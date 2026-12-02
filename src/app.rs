@@ -66,8 +66,9 @@ impl SourceElement {
                     .unwrap_or_else(|| fs.filepath.clone())
             }
             SourceElement::Text(te) => {
-                if te.content.len() > 14 {
-                    format!("\"{}…\"", &te.content[..14])
+                if te.content.chars().count() > 14 {
+                    let prefix: String = te.content.chars().take(14).collect();
+                    format!("\"{}…\"", prefix)
                 } else {
                     format!("\"{}\"", te.content)
                 }
@@ -79,6 +80,17 @@ impl SourceElement {
         match self {
             SourceElement::File(_) => "File",
             SourceElement::Text(_) => "Text",
+        }
+    }
+
+    pub fn short_type_badge(&self) -> &'static str {
+        match self {
+            SourceElement::File(fs) => match fs.input_type {
+                InputType::Svg => "SVG",
+                InputType::Png => "PNG",
+                InputType::Text => "TXT",
+            },
+            SourceElement::Text(_) => "TXT",
         }
     }
 }
@@ -153,6 +165,7 @@ impl AppState {
         self.status = snap.status;
         self.gcode = snap.gcode;
         self.gcode_dirty = snap.gcode_dirty;
+        self.estimate_dirty = true;
         self.dragging = false;
     }
 
@@ -174,6 +187,7 @@ impl AppState {
         self.status = snap.status;
         self.gcode = snap.gcode;
         self.gcode_dirty = snap.gcode_dirty;
+        self.estimate_dirty = true;
         self.dragging = false;
     }
 
@@ -353,6 +367,86 @@ impl AppState {
         self.estimate_dirty = true;
     }
 
+    pub fn move_all_elements(&mut self, dx: f64, dy: f64) {
+        for elem in &mut self.source_elements {
+            if !elem.is_visible() {
+                continue;
+            }
+            match elem {
+                SourceElement::File(ref mut fs) => {
+                    fs.path_offset.x += dx;
+                    fs.path_offset.y += dy;
+                }
+                SourceElement::Text(ref mut te) => {
+                    te.path_offset.x += dx;
+                    te.path_offset.y += dy;
+                }
+            }
+        }
+        for p in &mut self.paths {
+            p.translate(dx, dy);
+        }
+        self.bbox = BoundingBox::from_paths(&self.paths);
+        self.gcode_dirty = true;
+        self.estimate_dirty = true;
+    }
+
+    pub fn set_element_offset(&mut self, idx: usize, x: f64, y: f64) {
+        let Some(elem) = self.source_elements.get_mut(idx) else { return };
+        match elem {
+            SourceElement::File(ref mut fs) => {
+                fs.path_offset = Point::new(x, y);
+            }
+            SourceElement::Text(ref mut te) => {
+                te.path_offset = Point::new(x, y);
+            }
+        }
+        self.rebuild_all_paths();
+    }
+
+    pub fn reset_element_offset(&mut self, idx: usize) {
+        self.set_element_offset(idx, 0.0, 0.0);
+    }
+
+    pub fn reset_all_offsets(&mut self) {
+        self.position_offset = Point::new(0.0, 0.0);
+        for elem in &mut self.source_elements {
+            match elem {
+                SourceElement::File(ref mut fs) => fs.path_offset = Point::new(0.0, 0.0),
+                SourceElement::Text(ref mut te) => te.path_offset = Point::new(0.0, 0.0),
+            }
+        }
+        self.rebuild_all_paths();
+    }
+
+    pub fn element_bbox(&self, idx: usize) -> Option<BoundingBox> {
+        let elem = self.source_elements.get(idx)?;
+        let (start, count) = match elem {
+            SourceElement::File(fs) => (fs.path_start, fs.path_count),
+            SourceElement::Text(te) => (te.path_start, te.path_count),
+        };
+        if count == 0 || start >= self.paths.len() {
+            return None;
+        }
+        let end = (start + count).min(self.paths.len());
+        let slice = &self.paths[start..end];
+        if slice.is_empty() {
+            None
+        } else {
+            Some(BoundingBox::from_paths(slice))
+        }
+    }
+
+    pub fn is_out_of_bed(&self) -> bool {
+        if self.paths.is_empty() {
+            return false;
+        }
+        self.bbox.min_x < -0.01
+            || self.bbox.min_y < -0.01
+            || self.bbox.max_x > self.gcode_config.bed_width + 0.01
+            || self.bbox.max_y > self.gcode_config.bed_height + 0.01
+    }
+
     pub fn set_file_scale(&mut self, idx: usize, scale: f64) {
         let Some(elem) = self.source_elements.get_mut(idx) else { return };
         match elem {
@@ -420,6 +514,7 @@ impl AppState {
                 self.gcode_config = p.config.clone();
                 self.profile_name = p.name.clone();
                 self.gcode_dirty = true;
+                self.estimate_dirty = true;
                 self.status = format!("Device profile: {}", name);
                 return;
             }
@@ -428,6 +523,7 @@ impl AppState {
             self.gcode_config = GCodeConfig::default();
             self.profile_name = profiles::default_profile_name().to_string();
             self.gcode_dirty = true;
+            self.estimate_dirty = true;
             self.status = "Device profile: Custom".to_string();
         }
     }
@@ -438,6 +534,8 @@ impl AppState {
         self.bbox = BoundingBox::empty();
         self.gcode = String::new();
         self.gcode_dirty = true;
+        self.estimate_dirty = true;
+        self.estimate = None;
         self.error = None;
         self.status = "Cleared".to_string();
         self.position_offset = Point::new(0.0, 0.0);

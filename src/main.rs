@@ -14,6 +14,9 @@ mod serial;
 mod text_editor;
 
 #[cfg(feature = "gui")]
+mod theme;
+
+#[cfg(feature = "gui")]
 mod gui;
 
 fn main() -> anyhow::Result<()> {
@@ -48,13 +51,14 @@ fn run_gui() {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("PlotterControll")
-            .with_inner_size([1280.0, 800.0]),
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([960.0, 620.0]),
         ..Default::default()
     };
     eframe::run_native(
         "PlotterControll",
         options,
-        Box::new(|_cc| Ok(Box::new(gui::PlotterApp::default()))),
+        Box::new(|cc| Ok(Box::new(gui::PlotterApp::new(cc)))),
     )
     .expect("Failed to launch GUI");
 }

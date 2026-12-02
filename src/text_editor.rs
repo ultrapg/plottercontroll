@@ -1,7 +1,14 @@
 /// A simple embedded text editor that processes raw keyboard events
 /// to avoid depending on egui's TextEdit widget (which has platform issues).
 
-use eframe::egui::{self, Color32, FontId, Key, Rounding, Vec2};
+use crate::theme;
+use eframe::egui::{self, Color32, FontId, Key, Rounding, Stroke, Vec2};
+
+enum EditorAction {
+    None,
+    Done,
+    Cancel,
+}
 
 /// State for the embedded text editor.
 pub struct TextEditor {
@@ -35,29 +42,33 @@ impl TextEditor {
         }
 
         let mut result = None;
+        let mut action = EditorAction::None;
 
         let window_id = egui::Id::new("embed_text_editor");
         let inner = egui::Window::new("Text Editor")
             .id(window_id)
             .collapsible(false)
             .resizable(true)
-            .default_size([500.0, 350.0])
-            .min_width(300.0)
-            .min_height(200.0)
+            .default_size([520.0, 360.0])
+            .min_width(320.0)
+            .min_height(220.0)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 // Group frame for the text display
-                let text_color = Color32::WHITE;
+                let text_color = theme::TEXT_PRIMARY;
                 let font = FontId::monospace(16.0);
                 let line_height = 20.0;
 
                 // Calculate text area height from available space
                 let button_area = 60.0;
-                let hint_area = 20.0;
+                let hint_area = 22.0;
                 let text_area_height = (ui.available_height() - button_area - hint_area).max(100.0);
 
-                egui::Frame::group(ui.style())
-                    .inner_margin(egui::Margin::symmetric(8.0, 8.0))
+                egui::Frame::none()
+                    .fill(theme::BG_CANVAS)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(egui::Margin::symmetric(10.0, 10.0))
                     .show(ui, |ui| {
                         // Allocate a response widget to capture keyboard focus
                         let (resp, mut painter) = ui.allocate_painter(
@@ -73,7 +84,7 @@ impl TextEditor {
                         // If we have focus, process keyboard events
                         let has_focus = resp.has_focus();
                         if has_focus {
-                            self.process_key_events(ctx);
+                            action = self.process_key_events(ctx);
                             ctx.memory_mut(|m| { m.request_focus(resp.id); });
                         }
 
@@ -164,20 +175,24 @@ impl TextEditor {
                 // Buttons
                 ui.horizontal(|ui| {
                     let can_done = !self.text.trim().is_empty();
-                    if ui.add_enabled(can_done, egui::Button::new("Done")).clicked() {
+                    if ui.add_enabled(can_done, theme::primary_button("Done")).clicked()
+                        || (can_done && matches!(action, EditorAction::Done))
+                    {
                         result = Some(self.text.clone());
                         self.open = false;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button("Cancel").clicked() || matches!(action, EditorAction::Cancel) {
                         result = Some(String::new());
                         self.open = false;
                     }
                 });
 
                 ui.label(
-                    egui::RichText::new("Ctrl+C/V/X/A — Arrow keys, Backspace, Enter, Tab work")
-                        .size(11.0)
-                        .color(Color32::GRAY),
+                    egui::RichText::new(
+                        "Ctrl+Enter: Done  |  Esc: Cancel  |  Ctrl+C/V/X/A, Arrows, Backspace, Tab",
+                    )
+                    .size(11.0)
+                    .color(theme::TEXT_MUTED),
                 );
             });
 
@@ -190,7 +205,7 @@ impl TextEditor {
         result
     }
 
-    fn process_key_events(&mut self, ctx: &egui::Context) {
+    fn process_key_events(&mut self, ctx: &egui::Context) -> EditorAction {
         // Snapshot events in one pass
         let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
 
@@ -226,6 +241,12 @@ impl TextEditor {
                 } => {
                     let ctrl = modifiers.ctrl || modifiers.command;
 
+                    if *key == Key::Escape {
+                        return EditorAction::Cancel;
+                    }
+                    if ctrl && *key == Key::Enter {
+                        return EditorAction::Done;
+                    }
                     if ctrl && *key == Key::A {
                         self.cursor = self.text.len();
                         continue;
@@ -262,6 +283,7 @@ impl TextEditor {
                 _ => {}
             }
         }
+        EditorAction::None
     }
 
     fn handle_key(&mut self, key: Key, modifiers: &egui::Modifiers) {
