@@ -65,6 +65,24 @@ pub fn import_svg(filepath: &str, config: &SvgImportConfig) -> anyhow::Result<Ve
 fn import_svg_vector(tree: &usvg::Tree) -> anyhow::Result<Vec<PathData>> {
     let mut paths = Vec::new();
     process_group(tree.root(), &mut paths, usvg::Transform::default())?;
+    // Convert SVG Y-down coordinates into positive Y-up bed coordinates.
+    let svg_h = tree.size().height() as f64;
+    let max_y = paths
+        .iter()
+        .flat_map(|p| p.points.iter().map(|pt| pt.y))
+        .fold(0.0_f64, f64::max);
+    let flip_origin = svg_h.max(max_y);
+    let min_x = paths
+        .iter()
+        .flat_map(|p| p.points.iter().map(|pt| pt.x))
+        .fold(f64::INFINITY, f64::min);
+    let shift_x = if min_x.is_finite() && min_x < 0.0 { -min_x } else { 0.0 };
+    for path in &mut paths {
+        for pt in &mut path.points {
+            pt.x += shift_x;
+            pt.y = flip_origin - pt.y;
+        }
+    }
     log::info!("SVG vector: extracted {} paths", paths.len());
     Ok(paths)
 }
@@ -104,12 +122,13 @@ fn import_svg_raster(tree: &usvg::Tree, config: &SvgImportConfig) -> anyhow::Res
     let paths = trace_contours(&inverted, config.min_contour_len, config.simplify_epsilon);
     log::info!("SVG raster: {}x{} at {:.0} DPI → {} contours", w, h, config.raster_dpi, paths.len());
 
-    // Scale from pixel coords to mm
+    // Scale from pixel coords to mm (flip Y-down pixels into positive Y-up bed space)
     let pixel_to_mm = 1.0 / scale;
+    let y_max_px = h.saturating_sub(1) as f64;
     let result: Vec<PathData> = paths.into_iter().map(|mut p| {
         for pt in &mut p.points {
             pt.x *= pixel_to_mm;
-            pt.y = -pt.y * pixel_to_mm; // flip Y
+            pt.y = (y_max_px - pt.y) * pixel_to_mm;
         }
         p
     }).collect();

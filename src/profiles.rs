@@ -53,6 +53,10 @@ fn parse_profile(text: &str) -> Result<DeviceProfile, String> {
             "auto_home" => config.auto_home = val.parse().map_err(|e| format!("auto_home: {}", e))?,
             "travel_feedrate" => config.travel_feedrate = val.parse().map_err(|e| format!("travel_feedrate: {}", e))?,
             "optimize_enabled" => config.optimizer_config.enabled = val.parse().map_err(|e| format!("optimize_enabled: {}", e))?,
+            "const_speed" => config.const_speed = val.parse().map_err(|e| format!("const_speed: {}", e))?,
+            "min_segment_time" => config.min_segment_time = val.parse().map_err(|e| format!("min_segment_time: {}", e))?,
+            "const_speed_min_feedrate" => config.const_speed_min_feedrate = val.parse().map_err(|e| format!("const_speed_min_feedrate: {}", e))?,
+            "const_speed_max_feedrate" => config.const_speed_max_feedrate = val.parse().map_err(|e| format!("const_speed_max_feedrate: {}", e))?,
             "optimize_reverse" => config.optimizer_config.reverse_paths = val.parse().map_err(|e| format!("optimize_reverse: {}", e))?,
             "optimize_start_near_origin" => config.optimizer_config.start_at_closest_to_origin = val.parse().map_err(|e| format!("optimize_start_near_origin: {}", e))?,
             "optimize_scope" => {

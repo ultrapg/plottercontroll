@@ -2864,7 +2864,7 @@ impl PlotterApp {
                 .changed();
             changed |= ui
                 .checkbox(&mut self.state.gcode_config.y_axis_invert, "Invert Y axis")
-                .on_hover_text("Flip Y direction for bed-slinger printers")
+                .on_hover_text("Mirror Y within bed (Y = bed_height - Y) — stays in positive coordinates")
                 .changed();
             if changed {
                 self.state.gcode_dirty = true;

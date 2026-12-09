@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Status updates from the serial streaming thread.
 #[derive(Debug, Clone)]
@@ -22,10 +22,19 @@ pub enum SerialEvent {
     Response(String),
 }
 
+/// Strip inline ';' comments and surrounding whitespace from a G-code line.
+pub fn strip_comment(line: &str) -> &str {
+    line.split(';').next().unwrap_or("").trim()
+}
+
+fn is_ok_response(response: &str) -> bool {
+    response == "ok" || response.starts_with("ok ")
+}
+
 /// Open a serial port to the printer.
 pub fn open_port(port_name: &str, baud_rate: u32) -> anyhow::Result<Box<dyn SerialPort>> {
     let port = serialport::new(port_name, baud_rate)
-        .timeout(Duration::from_millis(5000))
+        .timeout(Duration::from_millis(2000))
         .open()?;
     log::info!("Opened serial port {} at {} baud", port_name, baud_rate);
     Ok(port)
@@ -59,14 +68,23 @@ pub fn stream_gcode(
         let mut line_number = 0u32;
         let mut reader = BufReader::new(port.try_clone().unwrap());
 
+        // Wait for Marlin DTR boot reset (~2s) while respecting cancellation
+        for _ in 0..20 {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(SerialEvent::Disconnected);
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+
         for line in lines {
             if cancel.load(Ordering::Relaxed) {
                 let _ = tx.send(SerialEvent::Disconnected);
                 return;
             }
 
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with(';') {
+            let clean = strip_comment(line);
+            if clean.is_empty() {
                 line_number += 1;
                 let _ = tx.send(SerialEvent::LineSent {
                     line: line.to_string(),
@@ -76,20 +94,27 @@ pub fn stream_gcode(
                 continue;
             }
 
-            // Send the command
-            let cmd = format!("{}\r\n", trimmed);
+            // Send the cleaned command (no inline ';' comments, '\n' line ending)
+            let cmd = format!("{}\n", clean);
             if let Err(e) = port.write_all(cmd.as_bytes()) {
                 let _ = tx.send(SerialEvent::Error(format!("Write error: {}", e)));
-                break;
+                let _ = tx.send(SerialEvent::Disconnected);
+                return;
             }
             if let Err(e) = port.flush() {
                 let _ = tx.send(SerialEvent::Error(format!("Flush error: {}", e)));
-                break;
+                let _ = tx.send(SerialEvent::Disconnected);
+                return;
             }
 
-            // Wait for 'ok' acknowledgment
+            // Wait for 'ok' acknowledgment (tolerates G28 homing / long moves up to 60s)
+            let cmd_start = Instant::now();
             let mut ack = String::new();
             loop {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(SerialEvent::Disconnected);
+                    return;
+                }
                 ack.clear();
                 match reader.read_line(&mut ack) {
                     Ok(0) => {
@@ -103,21 +128,30 @@ pub fn stream_gcode(
                         if !response.is_empty() {
                             let _ = tx.send(SerialEvent::Response(response.clone()));
                         }
-                        if response == "ok" || response.starts_with("ok ") {
+                        if is_ok_response(&response) {
                             break;
                         }
-                        // Some Marlin firmware sends 'wait' or other status
+                        if response.starts_with("echo:busy") {
+                            continue;
+                        }
                         if response.to_lowercase().contains("error") {
                             log::warn!("Marlin error: {}", response);
                         }
                     }
                     Err(e) => {
                         if e.kind() == std::io::ErrorKind::TimedOut {
-                            // Timeout - resend or break
+                            if cancel.load(Ordering::Relaxed) {
+                                let _ = tx.send(SerialEvent::Disconnected);
+                                return;
+                            }
+                            if cmd_start.elapsed() < Duration::from_secs(60) {
+                                continue;
+                            }
                             let _ = tx.send(SerialEvent::Error(
-                                "Timeout waiting for ok".to_string(),
+                                "Timeout waiting for ok (>60s)".to_string(),
                             ));
-                            break;
+                            let _ = tx.send(SerialEvent::Disconnected);
+                            return;
                         }
                         let _ = tx.send(SerialEvent::Error(format!(
                             "Read error: {}",
@@ -131,7 +165,7 @@ pub fn stream_gcode(
 
             line_number += 1;
             let _ = tx.send(SerialEvent::LineSent {
-                line: trimmed.to_string(),
+                line: clean.to_string(),
                 line_number,
                 total,
             });
@@ -145,29 +179,60 @@ pub fn stream_gcode(
 
 /// Send a single G-code command and wait for ok.
 pub fn send_command(port: &mut Box<dyn SerialPort>, command: &str) -> anyhow::Result<String> {
-    let cmd = format!("{}\r\n", command);
+    let clean = strip_comment(command);
+    if clean.is_empty() {
+        return Ok("ok".to_string());
+    }
+    let cmd = format!("{}\n", clean);
     port.write_all(cmd.as_bytes())?;
     port.flush()?;
 
+    let start = Instant::now();
     let mut reader = BufReader::new(port.as_mut());
     let mut response = String::new();
     loop {
         response.clear();
-        let n = reader.read_line(&mut response)?;
-        if n == 0 {
-            anyhow::bail!("Connection closed");
-        }
-        let trimmed = response.trim().to_string();
-        if trimmed == "ok" || trimmed.starts_with("ok ") {
-            return Ok(trimmed);
+        match reader.read_line(&mut response) {
+            Ok(0) => anyhow::bail!("Connection closed"),
+            Ok(_) => {
+                let trimmed = response.trim().to_string();
+                if is_ok_response(&trimmed) {
+                    return Ok(trimmed);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                if start.elapsed() >= Duration::from_secs(60) {
+                    anyhow::bail!("Timeout waiting for ok (>60s)");
+                }
+            }
+            Err(e) => return Err(e.into()),
         }
     }
 }
 
 /// Send an immediate command (like emergency stop) without waiting.
 pub fn send_immediate(port: &mut Box<dyn SerialPort>, command: &str) -> anyhow::Result<()> {
-    let cmd = format!("{}\r\n", command);
+    let clean = strip_comment(command);
+    if clean.is_empty() {
+        return Ok(());
+    }
+    let cmd = format!("{}\n", clean);
     port.write_all(cmd.as_bytes())?;
     port.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_strip_comment_and_ok() {
+        assert_eq!(strip_comment("  G1 X10 Y20 ; move "), "G1 X10 Y20");
+        assert_eq!(strip_comment("; full comment"), "");
+        assert_eq!(strip_comment("   "), "");
+        assert!(is_ok_response("ok"));
+        assert!(is_ok_response("ok N1 P15 B3"));
+        assert!(!is_ok_response("echo:busy: processing"));
+    }
 }

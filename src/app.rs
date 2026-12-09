@@ -1,5 +1,5 @@
 use crate::estimator::{self, EstimateResult};
-use crate::gcode_gen::{export_to_file, generate_gcode, GCodeConfig};
+use crate::gcode_gen::{generate_gcode, GCodeConfig};
 use crate::geometry::{BoundingBox, PathData, Point};
 use crate::importers::png::{import_png, PngImportConfig};
 use crate::importers::svg::{import_svg, SvgImportConfig};
@@ -1214,7 +1214,7 @@ impl AppState {
 
     pub fn export_gcode(&mut self, filepath: &str) -> anyhow::Result<()> {
         self.refresh_gcode();
-        export_to_file(&self.paths, &self.gcode_config, filepath)?;
+        std::fs::write(filepath, &self.gcode)?;
         self.status = format!("Exported G-code to {}", filepath);
         Ok(())
     }

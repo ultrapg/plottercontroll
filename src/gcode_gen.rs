@@ -57,8 +57,22 @@ fn fmt_coord(v: f64) -> String {
 }
 
 fn transform_point(p: Point, config: &GCodeConfig) -> Point {
-    let y = if config.y_axis_invert { -p.y } else { p.y };
-    Point::new(p.x, y)
+    let raw_y = if config.y_axis_invert {
+        config.bed_height - p.y
+    } else {
+        p.y
+    };
+    let x = if config.bed_width > 0.0 {
+        p.x.clamp(0.0, config.bed_width)
+    } else {
+        p.x.max(0.0)
+    };
+    let y = if config.bed_height > 0.0 {
+        raw_y.clamp(0.0, config.bed_height)
+    } else {
+        raw_y.max(0.0)
+    };
+    Point::new(x, y)
 }
 
 pub fn segment_feedrate(seg_len: f64, config: &GCodeConfig) -> f64 {
@@ -77,16 +91,16 @@ pub fn generate_gcode(paths: &[PathData], config: &GCodeConfig) -> String {
     writeln!(gcode, "; Pen up Z: {:.2}  Pen down Z: {:.2}", config.pen_up_z, config.pen_down_z).unwrap();
     writeln!(gcode, "; Feedrate XY: {:.0}  Feedrate Z: {:.0}", config.feedrate_xy, config.feedrate_z).unwrap();
 
-    // Preamble
-    writeln!(gcode, "G21 ; Set units to mm").unwrap();
-    writeln!(gcode, "G90 ; Use absolute positioning").unwrap();
+    // Preamble (no inline ';' comments on command lines for strict Marlin compatibility)
+    writeln!(gcode, "G21").unwrap();
+    writeln!(gcode, "G90").unwrap();
     if config.auto_home {
-        writeln!(gcode, "G28 ; Home all axes").unwrap();
+        writeln!(gcode, "G28").unwrap();
     }
     writeln!(gcode, "; Pen up to start").unwrap();
     writeln!(
         gcode,
-        "G1 Z{} F{} ; Pen up",
+        "G0 Z{} F{}",
         fmt_coord(config.pen_up_z),
         fmt_coord(config.feedrate_z)
     )
@@ -95,34 +109,39 @@ pub fn generate_gcode(paths: &[PathData], config: &GCodeConfig) -> String {
     // Travel to origin
     writeln!(
         gcode,
-        "G1 X0 Y0 F{} ; Move to origin",
+        "G0 X0.000 Y0.000 F{}",
         fmt_coord(config.travel_feedrate)
     )
     .unwrap();
 
     let mut path_count = 0u32;
     for path in paths {
-        if path.points.len() < 2 {
+        let finite_points: Vec<Point> = path
+            .points
+            .iter()
+            .copied()
+            .filter(|p| p.x.is_finite() && p.y.is_finite())
+            .collect();
+        if finite_points.len() < 2 {
             continue;
         }
 
-        let first = transform_point(path.points[0], config);
-        let _last = transform_point(path.points[path.points.len() - 1], config);
+        let first = transform_point(finite_points[0], config);
 
         path_count += 1;
-        writeln!(gcode, "; Path {} ({} segments)", path_count, path.points.len() - 1).unwrap();
+        writeln!(gcode, "; Path {} ({} segments)", path_count, finite_points.len() - 1).unwrap();
 
         // Move to start with pen up
         writeln!(
             gcode,
-            "G0 Z{} F{} ; Pen up before move",
+            "G0 Z{} F{}",
             fmt_coord(config.pen_up_z),
             fmt_coord(config.feedrate_z)
         )
         .unwrap();
         writeln!(
             gcode,
-            "G0 X{} Y{} F{} ; Move to start",
+            "G0 X{} Y{} F{}",
             fmt_coord(first.x),
             fmt_coord(first.y),
             fmt_coord(config.travel_feedrate)
@@ -130,15 +149,15 @@ pub fn generate_gcode(paths: &[PathData], config: &GCodeConfig) -> String {
         .unwrap();
         writeln!(
             gcode,
-            "G1 Z{} F{} ; Pen down",
+            "G1 Z{} F{}",
             fmt_coord(config.pen_down_z),
             fmt_coord(config.feedrate_z)
         )
         .unwrap();
 
         // Draw the path
-        let mut prev = transform_point(path.points[0], config);
-        for &p in &path.points[1..] {
+        let mut prev = first;
+        for &p in &finite_points[1..] {
             let tp = transform_point(p, config);
             let seg_len = prev.distance_to(tp);
             prev = tp;
@@ -154,8 +173,8 @@ pub fn generate_gcode(paths: &[PathData], config: &GCodeConfig) -> String {
         }
 
         // If closed, draw back to first point
-        if path.closed && path.points.len() > 2 {
-            let last = transform_point(path.points[path.points.len() - 1], config);
+        if path.closed && finite_points.len() > 2 {
+            let last = transform_point(finite_points[finite_points.len() - 1], config);
             let d = first.distance_to(last);
             if d > 0.01 {
                 let feed = segment_feedrate(d, config);
@@ -169,19 +188,29 @@ pub fn generate_gcode(paths: &[PathData], config: &GCodeConfig) -> String {
                 .unwrap();
             }
         }
+
+        // Lift pen after path completes
+        writeln!(
+            gcode,
+            "G0 Z{} F{}",
+            fmt_coord(config.pen_up_z),
+            fmt_coord(config.feedrate_z)
+        )
+        .unwrap();
     }
 
-    // Postamble: pen up, home
+    // Postamble: pen up, return to origin, wait for planner drain, disable steppers
     writeln!(gcode, "; Plot complete").unwrap();
     writeln!(
         gcode,
-        "G1 Z{} F{} ; Pen up",
+        "G0 Z{} F{}",
         fmt_coord(config.pen_up_z),
         fmt_coord(config.feedrate_z)
     )
     .unwrap();
-    writeln!(gcode, "G1 X0 Y0 F{} ; Return to origin", fmt_coord(config.travel_feedrate)).unwrap();
-    writeln!(gcode, "M84 ; Disable steppers").unwrap();
+    writeln!(gcode, "G0 X0.000 Y0.000 F{}", fmt_coord(config.travel_feedrate)).unwrap();
+    writeln!(gcode, "M400").unwrap();
+    writeln!(gcode, "M84").unwrap();
     writeln!(gcode, "; End of G-code").unwrap();
 
     gcode
@@ -211,15 +240,62 @@ mod tests {
         }];
         let mut config = GCodeConfig::default();
         config.auto_home = true;
-        config.y_axis_invert = true;
+        config.y_axis_invert = false;
         let gcode = generate_gcode(&paths, &config);
         assert!(gcode.contains("G21"));
         assert!(gcode.contains("G90"));
         assert!(gcode.contains("G28"));
-        assert!(gcode.contains("G0 X10.000 Y-10.000")); // y inverted, first point is G0
+        assert!(gcode.contains("G0 X10.000 Y10.000"));
+        assert!(gcode.contains("G1 X20.000 Y10.000"));
+        assert!(gcode.contains("G1 X20.000 Y20.000"));
         assert!(gcode.contains("G1 Z0.000")); // pen down
-        assert!(gcode.contains("G1 Z5.000")); // pen up
+        assert!(gcode.contains("G0 Z5.000")); // pen up
+        assert!(gcode.contains("M400"));
         assert!(gcode.contains("M84"));
+        // Verify no inline comments on command lines
+        for line in gcode.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with(';') {
+                assert!(
+                    !trimmed.contains(';'),
+                    "Motion/command line should not contain inline comment: {}",
+                    trimmed
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_y_axis_invert_stays_positive_within_bed() {
+        let paths = vec![PathData {
+            points: vec![Point::new(10.0, 10.0), Point::new(25.0, 30.0)],
+            closed: false,
+        }];
+        let mut config = GCodeConfig::default();
+        config.bed_width = 220.0;
+        config.bed_height = 220.0;
+        config.y_axis_invert = true;
+        let gcode = generate_gcode(&paths, &config);
+        assert!(gcode.contains("G0 X10.000 Y210.000"));
+        assert!(gcode.contains("G1 X25.000 Y190.000"));
+        assert!(!gcode.contains("Y-"));
+    }
+
+    #[test]
+    fn test_coordinates_clamped_to_bed_bounds() {
+        let paths = vec![PathData {
+            points: vec![Point::new(-5.0, -10.0), Point::new(300.0, 250.0)],
+            closed: false,
+        }];
+        let mut config = GCodeConfig::default();
+        config.bed_width = 220.0;
+        config.bed_height = 220.0;
+        config.y_axis_invert = false;
+        let gcode = generate_gcode(&paths, &config);
+        assert!(gcode.contains("G0 X0.000 Y0.000"));
+        assert!(gcode.contains("G1 X220.000 Y220.000"));
+        assert!(!gcode.contains("X-"));
+        assert!(!gcode.contains("Y-"));
     }
 
     #[test]
