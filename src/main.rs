@@ -6,9 +6,11 @@ mod geometry;
 mod hershey;
 mod importers;
 mod optimizer;
+mod path_ops;
 mod profiles;
 mod project;
 mod serial;
+mod shapes;
 
 #[cfg(feature = "gui")]
 mod text_editor;
