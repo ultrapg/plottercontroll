@@ -1,7 +1,8 @@
 use crate::app::{AppState, BedAlign, InputType, SourceElement};
 use crate::geometry::{rdp_simplify, BoundingBox, PathData, Point};
 use crate::importers::png::{
-    import_png, import_png_from_image, PngImportConfig, PngImportMode,
+    export_paths_to_svg, import_png, trace_png_with_preview, HalftoneShape, PngImportConfig,
+    PngImportMode, PngTraceOutput,
 };
 use crate::importers::svg::{import_svg, SvgImportConfig};
 use crate::importers::text::TextImportConfig;
@@ -18,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 #[derive(PartialEq, Clone, Copy)]
 enum ToolMode {
@@ -129,6 +131,8 @@ enum TextEditorTarget {
 enum PngPreviewView {
     Traced,
     Overlay,
+    SideBySide,
+    Preprocessed,
     Source,
 }
 
@@ -213,9 +217,11 @@ pub struct PlotterApp {
     text_editor: TextEditor,
     text_editor_target: TextEditorTarget,
 
-    // PNG import dialog
+    // PNG / Image-to-Plottable Studio dialog
     show_png_dialog: bool,
     png_dialog_config: PngImportConfig,
+    png_editing_element: Option<usize>,
+    png_importing_target: Option<usize>,
     pending_png_path: Option<String>,
     importing_png_path: Option<String>,
     png_importing: bool,
@@ -223,11 +229,20 @@ pub struct PlotterApp {
     png_import_handle: Option<JoinHandle<()>>,
     png_loaded_image: Option<Arc<image::DynamicImage>>,
     png_source_texture: Option<egui::TextureHandle>,
+    png_preprocessed_texture: Option<egui::TextureHandle>,
     png_preview_paths: Vec<PathData>,
+    png_preview_world_size: (f64, f64),
     png_preview_dirty: bool,
     png_preview_running: bool,
-    png_preview_rx: Option<Receiver<anyhow::Result<Vec<PathData>>>>,
+    png_preview_gen: u64,
+    png_preview_debounce_until: Option<Instant>,
+    png_preview_rx: Option<Receiver<(u64, anyhow::Result<PngTraceOutput>)>>,
     png_preview_view: PngPreviewView,
+    png_preview_zoom: f32,
+    png_preview_pan: Vec2,
+    png_preview_paper_bg: bool,
+    png_preview_show_travels: bool,
+    png_preview_estimate: Option<crate::estimator::EstimateResult>,
 
     // SVG import dialog
     show_svg_dialog: bool,
@@ -308,6 +323,8 @@ impl Default for PlotterApp {
             text_editor_target: TextEditorTarget::TextDialog,
             show_png_dialog: false,
             png_dialog_config: PngImportConfig::default(),
+            png_editing_element: None,
+            png_importing_target: None,
             pending_png_path: None,
             importing_png_path: None,
             png_importing: false,
@@ -315,11 +332,20 @@ impl Default for PlotterApp {
             png_import_handle: None,
             png_loaded_image: None,
             png_source_texture: None,
+            png_preprocessed_texture: None,
             png_preview_paths: Vec::new(),
+            png_preview_world_size: (100.0, 100.0),
             png_preview_dirty: false,
             png_preview_running: false,
+            png_preview_gen: 0,
+            png_preview_debounce_until: None,
             png_preview_rx: None,
             png_preview_view: PngPreviewView::Overlay,
+            png_preview_zoom: 1.0,
+            png_preview_pan: Vec2::ZERO,
+            png_preview_paper_bg: true,
+            png_preview_show_travels: false,
+            png_preview_estimate: None,
             show_svg_dialog: false,
             svg_dialog_config: SvgImportConfig::default(),
             pending_svg_path: None,
@@ -796,20 +822,53 @@ impl PlotterApp {
     }
 
     fn open_png_import(&mut self, path: &str) {
+        let cfg = self.state.png_config.clone();
+        self.load_png_into_studio(path, cfg, None);
+    }
+
+    fn open_png_studio(&mut self) {
+        if self.png_loaded_image.is_none() {
+            self.png_editing_element = None;
+            self.png_dialog_config = self.state.png_config.clone();
+        }
+        self.show_png_dialog = true;
+    }
+
+    fn open_png_retrace(&mut self, idx: usize) {
+        let Some(SourceElement::File(ref fs)) = self.state.source_elements.get(idx) else {
+            return;
+        };
+        let path = fs.filepath.clone();
+        let cfg = fs
+            .png_config
+            .clone()
+            .unwrap_or_else(|| self.state.png_config.clone());
+        self.load_png_into_studio(&path, cfg, Some(idx));
+    }
+
+    fn load_png_into_studio(&mut self, path: &str, config: PngImportConfig, editing: Option<usize>) {
         self.pending_png_path = Some(path.to_string());
-        self.png_dialog_config = self.state.png_config.clone();
+        self.png_dialog_config = config;
+        self.png_editing_element = editing;
         self.png_source_texture = None;
+        self.png_preprocessed_texture = None;
         self.png_preview_paths.clear();
+        self.png_preview_estimate = None;
         self.png_preview_rx = None;
         self.png_preview_running = false;
+        self.png_preview_zoom = 1.0;
+        self.png_preview_pan = Vec2::ZERO;
         match image::open(path) {
             Ok(img) => {
                 self.png_loaded_image = Some(Arc::new(img));
+                self.png_preview_gen = self.png_preview_gen.wrapping_add(1);
                 self.png_preview_dirty = true;
+                self.png_preview_debounce_until = Some(Instant::now());
                 self.show_png_dialog = true;
             }
             Err(e) => {
                 self.pending_png_path = None;
+                self.png_editing_element = None;
                 self.png_loaded_image = None;
                 self.error_message = format!("Failed to open image: {}", e);
                 self.show_error = true;
@@ -819,13 +878,19 @@ impl PlotterApp {
 
     fn close_png_dialog(&mut self) {
         self.show_png_dialog = false;
+        self.png_editing_element = None;
         self.pending_png_path = None;
         self.png_loaded_image = None;
         self.png_source_texture = None;
+        self.png_preprocessed_texture = None;
         self.png_preview_paths.clear();
+        self.png_preview_estimate = None;
         self.png_preview_rx = None;
         self.png_preview_dirty = false;
         self.png_preview_running = false;
+        self.png_preview_debounce_until = None;
+        self.png_preview_zoom = 1.0;
+        self.png_preview_pan = Vec2::ZERO;
     }
 
     fn open_add_text_dialog(&mut self) {
@@ -983,14 +1048,32 @@ impl PlotterApp {
             return;
         }
 
-        // Build source thumbnail texture once
-        if self.png_source_texture.is_none() {
+        // Build (or re-orient) source thumbnail texture cleanly so Overlay matches rotate/flip
+        let orient_key = (
+            self.png_dialog_config.rotate_90 % 4,
+            self.png_dialog_config.flip_h,
+            self.png_dialog_config.flip_v,
+        );
+        let needs_src_tex = self.png_source_texture.is_none();
+        if needs_src_tex {
             if let Some(ref img) = self.png_loaded_image {
-                let thumb = if img.width().max(img.height()) > 512 {
+                let mut thumb = if img.width().max(img.height()) > 512 {
                     img.resize(512, 512, image::imageops::FilterType::Triangle)
                 } else {
                     (**img).clone()
                 };
+                thumb = match orient_key.0 {
+                    1 => thumb.rotate90(),
+                    2 => thumb.rotate180(),
+                    3 => thumb.rotate270(),
+                    _ => thumb,
+                };
+                if orient_key.1 {
+                    thumb = thumb.fliph();
+                }
+                if orient_key.2 {
+                    thumb = thumb.flipv();
+                }
                 let rgba = thumb.to_rgba8();
                 let (tw, th) = rgba.dimensions();
                 let mut flat = Vec::with_capacity((tw * th * 4) as usize);
@@ -1015,12 +1098,37 @@ impl PlotterApp {
         // Poll active preview worker
         if let Some(ref rx) = self.png_preview_rx {
             match rx.try_recv() {
-                Ok(Ok(paths)) => {
-                    self.png_preview_paths = paths;
+                Ok((gen_id, Ok(out))) => {
+                    if gen_id == self.png_preview_gen {
+                        let (pw, ph) = out.preprocessed.dimensions();
+                        let mut flat = Vec::with_capacity((pw * ph * 4) as usize);
+                        for px in out.preprocessed.pixels() {
+                            let v = px.0[0];
+                            flat.push(v);
+                            flat.push(v);
+                            flat.push(v);
+                            flat.push(255);
+                        }
+                        let pre_img = egui::ColorImage::from_rgba_unmultiplied(
+                            [pw as usize, ph as usize],
+                            &flat,
+                        );
+                        self.png_preprocessed_texture = Some(ctx.load_texture(
+                            "png_import_preview_pre",
+                            pre_img,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                        self.png_preview_world_size = (out.world_w, out.world_h);
+                        self.png_preview_paths = out.paths;
+                        self.png_preview_estimate = Some(crate::estimator::estimate(
+                            &self.png_preview_paths,
+                            &self.state.gcode_config,
+                        ));
+                    }
                     self.png_preview_running = false;
                     self.png_preview_rx = None;
                 }
-                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                Ok((_, Err(_))) | Err(TryRecvError::Disconnected) => {
                     self.png_preview_running = false;
                     self.png_preview_rx = None;
                 }
@@ -1030,20 +1138,29 @@ impl PlotterApp {
             }
         }
 
-        // Kick off preview worker when settings change
+        // Launch debounced preview worker when settings change
         if self.png_preview_dirty && !self.png_preview_running {
-            if let Some(ref img) = self.png_loaded_image {
-                let img_clone = Arc::clone(img);
-                let cfg = self.png_dialog_config.clone();
-                let (tx, rx) = mpsc::channel();
-                self.png_preview_rx = Some(rx);
-                self.png_preview_running = true;
-                self.png_preview_dirty = false;
-                std::thread::spawn(move || {
-                    let res = import_png_from_image(&img_clone, &cfg);
-                    tx.send(res).ok();
-                });
-                ctx.request_repaint();
+            let ready = self
+                .png_preview_debounce_until
+                .is_none_or(|deadline| Instant::now() >= deadline);
+            if ready {
+                if let Some(ref img) = self.png_loaded_image {
+                    let img_clone = Arc::clone(img);
+                    let cfg = self.png_dialog_config.clone();
+                    let gen_id = self.png_preview_gen;
+                    let (tx, rx) = mpsc::channel();
+                    self.png_preview_rx = Some(rx);
+                    self.png_preview_running = true;
+                    self.png_preview_dirty = false;
+                    self.png_preview_debounce_until = None;
+                    std::thread::spawn(move || {
+                        let res = trace_png_with_preview(&img_clone, &cfg);
+                        tx.send((gen_id, res)).ok();
+                    });
+                    ctx.request_repaint();
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(25));
             }
         }
 
@@ -1051,603 +1168,947 @@ impl PlotterApp {
             .pending_png_path
             .as_deref()
             .map(short_filename)
-            .unwrap_or("Image");
+            .unwrap_or("No Image");
         let (img_w, img_h) = self
             .png_loaded_image
             .as_ref()
             .map(|i| (i.width(), i.height()))
-            .unwrap_or((100, 100));
+            .unwrap_or((0, 0));
+
+        let title = if let Some(edit_idx) = self.png_editing_element {
+            format!("Image-to-Plottable Studio — Editing #{} ({})", edit_idx + 1, filename)
+        } else if img_w > 0 {
+            format!("Image-to-Plottable Studio — {} ({}×{})", filename, img_w, img_h)
+        } else {
+            "Image-to-Plottable Studio".to_string()
+        };
 
         let mut import_clicked = false;
         let mut cancel_clicked = false;
+        let mut export_svg_clicked = false;
+        let mut choose_new_file: Option<String> = None;
 
-        egui::Window::new(format!("Import Image — {} ({}×{})", filename, img_w, img_h))
+        let screen = ctx.screen_rect();
+        let (win_w, win_h) = if self.png_loaded_image.is_none() {
+            let max_w = (screen.width() - 16.0).max(280.0);
+            let max_h = (screen.height() - 16.0).max(200.0);
+            (
+                (screen.width() - 32.0).clamp(340.0, 520.0).min(max_w),
+                (screen.height() - 32.0).clamp(210.0, 280.0).min(max_h),
+            )
+        } else {
+            (
+                (screen.width() - 32.0).min(1080.0).max(320.0),
+                (screen.height() - 32.0).min(700.0).max(280.0),
+            )
+        };
+
+        egui::Window::new(title)
+            .id(Id::new("png_studio_window"))
             .collapsible(false)
-            .resizable(true)
-            .default_size([860.0, 560.0])
-            .min_width(680.0)
-            .min_height(460.0)
+            .resizable(false)
+            .fixed_size(Vec2::new(win_w, win_h))
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                // Quick presets bar
+                if self.png_loaded_image.is_none() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(60.0);
+                        ui.label(
+                            egui::RichText::new("Image-to-Plottable Studio")
+                                .size(18.0)
+                                .strong(),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Convert photos, logos, sketches, and illustrations into plotter-ready paths.",
+                            )
+                            .color(theme::TEXT_MUTED),
+                        );
+                        ui.add_space(16.0);
+                        if ui.add(theme::primary_button("Choose Image File...")).clicked() {
+                            if let Some(p) = open_file_dialog("png") {
+                                choose_new_file = Some(p);
+                            }
+                        }
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Supports .png, .jpg, .jpeg, .bmp, .webp — or drag and drop onto the window.",
+                            )
+                            .size(11.5)
+                            .color(theme::TEXT_MUTED),
+                        );
+                        ui.add_space(40.0);
+                    });
+                    ui.separator();
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            cancel_clicked = true;
+                        }
+                    });
+                    return;
+                }
+
+                // Header bar: Change Image + 10 one-click style presets
                 let mut dirty = false;
+                let mut orient_changed = false;
                 ui.horizontal(|ui| {
+                    let pick_label = if self.png_editing_element.is_some() {
+                        "Replace Image..."
+                    } else {
+                        "Open Image..."
+                    };
+                    if ui.button(pick_label).clicked() {
+                        if let Some(p) = open_file_dialog("png") {
+                            choose_new_file = Some(p);
+                        }
+                    }
+                    ui.separator();
                     ui.label(egui::RichText::new("Presets:").color(theme::TEXT_MUTED));
-                    if ui
-                        .button("Logo / Icon")
-                        .on_hover_text("Clean monochrome vector outline")
-                        .clicked()
-                    {
-                        self.png_dialog_config.mode = PngImportMode::Monochrome;
-                        self.png_dialog_config.threshold_value = 0;
-                        self.png_dialog_config.blur_sigma = 0.5;
-                        self.png_dialog_config.fill_enabled = false;
-                        self.png_dialog_config.invert = false;
-                        dirty = true;
-                    }
-                    if ui
-                        .button("Sketch")
-                        .on_hover_text("Single-stroke centerlines for line art")
-                        .clicked()
-                    {
-                        self.png_dialog_config.mode = PngImportMode::Centerlines;
-                        self.png_dialog_config.threshold_value = 0;
-                        self.png_dialog_config.blur_sigma = 0.8;
-                        self.png_dialog_config.simplify_epsilon = 1.2;
-                        self.png_dialog_config.invert = false;
-                        dirty = true;
-                    }
-                    if ui
-                        .button("Photo Edges")
-                        .on_hover_text("Canny edge contour tracing")
-                        .clicked()
-                    {
-                        self.png_dialog_config.mode = PngImportMode::EdgeDetection;
-                        self.png_dialog_config.blur_sigma = 1.2;
-                        self.png_dialog_config.canny_low = 25.0;
-                        self.png_dialog_config.canny_high = 70.0;
-                        self.png_dialog_config.invert = false;
-                        dirty = true;
-                    }
-                    if ui
-                        .button("Tonal Hatch")
-                        .on_hover_text("Multi-layer angled cross-hatch shading")
-                        .clicked()
-                    {
-                        self.png_dialog_config.mode = PngImportMode::CrosshatchShading;
-                        self.png_dialog_config.blur_sigma = 0.8;
-                        self.png_dialog_config.shade_levels = 4;
-                        self.png_dialog_config.shade_spacing_mm = 1.5;
-                        self.png_dialog_config.invert = false;
-                        dirty = true;
-                    }
-                    if ui
-                        .button("Squiggle Art")
-                        .on_hover_text("Continuous sinusoidal wave scanlines")
-                        .clicked()
-                    {
-                        self.png_dialog_config.mode = PngImportMode::ScanlineWave;
-                        self.png_dialog_config.blur_sigma = 1.0;
-                        self.png_dialog_config.wave_lines = 55;
-                        self.png_dialog_config.wave_amplitude = 1.2;
-                        self.png_dialog_config.wave_frequency = 0.6;
-                        self.png_dialog_config.invert = false;
-                        dirty = true;
-                    }
+                    let presets_max_w = ui.available_width().max(80.0);
+                    egui::ScrollArea::horizontal()
+                        .id_salt("png_presets_scroll")
+                        .max_width(presets_max_w)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.button("Logo / Icon").on_hover_text("Clean vector silhouette").clicked() {
+                                    self.png_dialog_config.mode = PngImportMode::Monochrome;
+                                    self.png_dialog_config.threshold_value = 0;
+                                    self.png_dialog_config.adaptive_threshold = false;
+                                    self.png_dialog_config.blur_sigma = 0.5;
+                                    self.png_dialog_config.fill_enabled = false;
+                                    self.png_dialog_config.invert = false;
+                                    self.png_dialog_config.smooth_iterations = 1;
+                                    dirty = true;
+                                }
+                                if ui.button("Line Sketch").on_hover_text("Single-stroke centerline skeleton").clicked() {
+                                    self.png_dialog_config.mode = PngImportMode::Centerlines;
+                                    self.png_dialog_config.threshold_value = 0;
+                                    self.png_dialog_config.adaptive_threshold = false;
+                                    self.png_dialog_config.spur_prune_px = 4;
+                                    self.png_dialog_config.blur_sigma = 0.7;
+                                    self.png_dialog_config.simplify_epsilon = 1.1;
+                                    self.png_dialog_config.invert = false;
+                                    dirty = true;
+                                }
+                                if ui.button("Ink Outline").on_hover_text("Canny photo edge contours").clicked() {
+                                    self.png_dialog_config.mode = PngImportMode::EdgeDetection;
+                                    self.png_dialog_config.blur_sigma = 1.1;
+                                    self.png_dialog_config.canny_low = 25.0;
+                                    self.png_dialog_config.canny_high = 70.0;
+                                    self.png_dialog_config.join_gap_mm = 0.6;
+                                    self.png_dialog_config.invert = false;
+                                    dirty = true;
+                                }
+                                if ui.button("1-Line Spiral").on_hover_text("Single modulated Archimedean spiral").clicked() {
+                                    self.png_dialog_config.mode = PngImportMode::SpiralArt;
+                                    self.png_dialog_config.blur_sigma = 0.9;
+                                    self.png_dialog_config.spiral_rings = 65;
+                                    self.png_dialog_config.spiral_amplitude = 1.1;
+                                    self.png_dialog_config.spiral_frequency = 1.4;
+                                    self.png_dialog_config.spiral_skip_white = false;
+                                    self.png_dialog_config.spiral_circular_crop = false;
+                                    self.png_dialog_config.invert = false;
+                                    dirty = true;
+                                }
+                                if ui.button("1-Line TSP").on_hover_text("Continuous 1-line stipple TSP tour").clicked() {
+                                    self.png_dialog_config.mode = PngImportMode::StippleTsp;
+                                    self.png_dialog_config.blur_sigma = 0.8;
+                                    self.png_dialog_config.stipple_count = 1600;
+                                    self.png_dialog_config.stipple_tsp_connect = true;
+                                    self.png_dialog_config.stipple_relax_iters = 2;
+                                    self.png_dialog_config.invert = false;
+                                    dirty = true;
+                                }
+                                if ui.button("Portrait Hatch").on_hover_text("Multi-layer tonal cross-hatch shading").clicked() {
+                                    self.png_dialog_config.mode = PngImportMode::CrosshatchShading;
+                                    self.png_dialog_config.blur_sigma = 0.8;
+                                    self.png_dialog_config.shade_levels = 4;
+                                    self.png_dialog_config.shade_spacing_mm = 1.4;
+                                    self.png_dialog_config.hatch_base_angle_deg = 45.0;
+                                    self.png_dialog_config.hatch_gap_bridge_px = 2.5;
+                                    self.png_dialog_config.invert = false;
+                                    dirty = true;
+                                }
+                                if ui.button("Flow Sketch").on_hover_text("Contour-following flow field strokes").clicked() {
+                                    self.png_dialog_config.mode = PngImportMode::FlowField;
+                                    self.png_dialog_config.blur_sigma = 1.1;
+                                    self.png_dialog_config.flow_num_strokes = 900;
+                                    self.png_dialog_config.flow_max_len_mm = 22.0;
+                                    self.png_dialog_config.flow_step_mm = 0.7;
+                                    self.png_dialog_config.flow_ink_weight = 0.45;
+                                    self.png_dialog_config.invert = false;
+                                    dirty = true;
+                                }
+                                if ui.button("Halftone Pop").on_hover_text("Staggered halftone dot grid").clicked() {
+                                    self.png_dialog_config.mode = PngImportMode::HalftoneDots;
+                                    self.png_dialog_config.blur_sigma = 1.0;
+                                    self.png_dialog_config.halftone_spacing_mm = 2.6;
+                                    self.png_dialog_config.halftone_shape = HalftoneShape::FilledSpiral;
+                                    self.png_dialog_config.halftone_stagger = true;
+                                    self.png_dialog_config.halftone_angle_deg = 15.0;
+                                    self.png_dialog_config.invert = false;
+                                    dirty = true;
+                                }
+                                if ui.button("Linocut").on_hover_text("Posterized tonal bands with alternating hatches").clicked() {
+                                    self.png_dialog_config.mode = PngImportMode::PosterizeBands;
+                                    self.png_dialog_config.blur_sigma = 1.1;
+                                    self.png_dialog_config.posterize_levels = 4;
+                                    self.png_dialog_config.posterize_hatch_fill = true;
+                                    self.png_dialog_config.posterize_hatch_spacing_mm = 1.4;
+                                    self.png_dialog_config.invert = false;
+                                    dirty = true;
+                                }
+                                if ui.button("Squiggle").on_hover_text("Continuous sinusoidal wave scanlines").clicked() {
+                                    self.png_dialog_config.mode = PngImportMode::ScanlineWave;
+                                    self.png_dialog_config.blur_sigma = 1.0;
+                                    self.png_dialog_config.wave_lines = 55;
+                                    self.png_dialog_config.wave_amplitude = 1.2;
+                                    self.png_dialog_config.wave_frequency = 0.65;
+                                    self.png_dialog_config.wave_skip_white = true;
+                                    self.png_dialog_config.wave_white_cutoff = 0.06;
+                                    self.png_dialog_config.wave_angle_deg = 0.0;
+                                    self.png_dialog_config.invert = false;
+                                    dirty = true;
+                                }
+                            });
+                        });
                 });
                 ui.separator();
 
-                // Split pane: left settings + right live preview
-                let footer_h = 44.0;
-                let body_h = (ui.available_height() - footer_h).max(240.0);
-                ui.allocate_ui(Vec2::new(ui.available_width(), body_h), |ui| {
-                    ui.columns(2, |cols| {
-                        // Left column: Controls inside ScrollArea
-                        egui::ScrollArea::vertical()
-                            .id_salt("png_settings_scroll")
-                            .show(&mut cols[0], |ui| {
-                                theme::card_frame().show(ui, |ui| {
-                                    theme::section_title(ui, "Tracing Mode");
-                                    let current_mode = self.png_dialog_config.mode.name();
-                                    egui::ComboBox::from_id_salt("png_mode")
-                                        .width(ui.available_width())
-                                        .selected_text(current_mode)
-                                        .show_ui(ui, |ui| {
-                                            for mode in PngImportMode::all() {
-                                                if ui
-                                                    .selectable_label(
-                                                        self.png_dialog_config.mode == *mode,
-                                                        mode.name(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.png_dialog_config.mode = *mode;
-                                                    dirty = true;
+                // Main split body: clamped strictly inside window height & width
+                let footer_h = 38.0;
+                let inner_w = ui.available_width().max(260.0);
+                let body_h = (ui.available_height() - footer_h - 8.0).max(160.0);
+                let left_w = (inner_w * 0.34).clamp(240.0, 336.0).min(inner_w * 0.46);
+                let right_w = (inner_w - left_w - 14.0).max(160.0);
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, body_h),
+                    Layout::left_to_right(Align::Min),
+                    |ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(left_w, body_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_max_width(left_w);
+                                ui.set_max_height(body_h);
+                                ui.spacing_mut().slider_width = (left_w - 155.0).clamp(70.0, 120.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("png_settings_scroll")
+                                    .max_width(left_w)
+                                    .max_height(body_h)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                    // 1. Tracing Mode Selector Grid (all 10 modes)
+                                    theme::card_frame().show(ui, |ui| {
+                                        theme::section_title(ui, "Tracing Mode");
+                                        let modes = PngImportMode::all();
+                                        let btn_w = ((ui.available_width() - 8.0) * 0.5).max(80.0);
+                                        egui::Grid::new("png_mode_selector_grid")
+                                            .num_columns(2)
+                                            .spacing([6.0, 5.0])
+                                            .show(ui, |ui| {
+                                                for (i, mode) in modes.iter().enumerate() {
+                                                    let selected = self.png_dialog_config.mode == *mode;
+                                                    let resp = ui
+                                                        .add_sized(
+                                                            [btn_w, 24.0],
+                                                            egui::SelectableLabel::new(
+                                                                selected,
+                                                                mode.name(),
+                                                            ),
+                                                        )
+                                                        .on_hover_text(mode.short_desc());
+                                                    if resp.clicked() {
+                                                        self.png_dialog_config.mode = *mode;
+                                                        dirty = true;
+                                                    }
+                                                    if i % 2 == 1 {
+                                                        ui.end_row();
+                                                    }
                                                 }
-                                            }
-                                        });
+                                            });
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(self.png_dialog_config.mode.short_desc())
+                                                    .size(11.0)
+                                                    .color(theme::TEXT_MUTED),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
 
                                     ui.add_space(6.0);
-                                    egui::Grid::new("png_mode_grid")
-                                        .num_columns(2)
-                                        .spacing([12.0, 6.0])
-                                        .show(ui, |ui| {
-                                            match self.png_dialog_config.mode {
-                                                PngImportMode::EdgeDetection => {
-                                                    ui.label("Canny Low:");
-                                                    dirty |= ui
-                                                        .add(
-                                                            egui::Slider::new(
-                                                                &mut self.png_dialog_config.canny_low,
-                                                                1.0..=100.0,
-                                                            ),
-                                                        )
-                                                        .changed();
-                                                    ui.end_row();
 
-                                                    ui.label("Canny High:");
-                                                    dirty |= ui
-                                                        .add(
-                                                            egui::Slider::new(
-                                                                &mut self.png_dialog_config.canny_high,
-                                                                1.0..=150.0,
-                                                            ),
-                                                        )
-                                                        .changed();
-                                                    ui.end_row();
-                                                }
-                                                PngImportMode::Monochrome
-                                                | PngImportMode::Centerlines => {
-                                                    ui.label("Threshold:")
-                                                        .on_hover_text("0 = automatic Otsu threshold");
-                                                    let mut t =
-                                                        self.png_dialog_config.threshold_value as u32;
-                                                    ui.horizontal(|ui| {
-                                                        dirty |= ui
-                                                            .add(egui::Slider::new(&mut t, 0..=255))
-                                                            .changed();
-                                                        if t == 0 {
-                                                            ui.label(
-                                                                egui::RichText::new("Auto")
-                                                                    .size(11.0)
-                                                                    .color(theme::TEXT_MUTED),
-                                                            );
+                                    // 2. Mode Parameters Card
+                                    theme::card_frame().show(ui, |ui| {
+                                        theme::section_title(ui, "Mode Parameters");
+                                        egui::Grid::new("png_mode_grid")
+                                            .num_columns(2)
+                                            .spacing([10.0, 6.0])
+                                            .show(ui, |ui| {
+                                                match self.png_dialog_config.mode {
+                                                    PngImportMode::EdgeDetection => {
+                                                        ui.label("Canny Low:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.canny_low, 1.0..=100.0)).changed();
+                                                        ui.end_row();
+                                                        ui.label("Canny High:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.canny_high, 5.0..=160.0)).changed();
+                                                        ui.end_row();
+                                                    }
+                                                    PngImportMode::Monochrome | PngImportMode::Centerlines => {
+                                                        ui.label("Adaptive:");
+                                                        dirty |= ui.checkbox(&mut self.png_dialog_config.adaptive_threshold, "Local adaptive").on_hover_text("Local neighborhood threshold for uneven lighting").changed();
+                                                        ui.end_row();
+
+                                                        if self.png_dialog_config.adaptive_threshold {
+                                                            ui.label("Window R:");
+                                                            dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.adaptive_radius, 3..=48).suffix(" px")).changed();
+                                                            ui.end_row();
+                                                            ui.label("Bias:");
+                                                            dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.adaptive_bias, -10..=35)).changed();
+                                                            ui.end_row();
+                                                        } else {
+                                                            ui.label("Threshold:").on_hover_text("0 = automatic Otsu threshold");
+                                                            let mut t = self.png_dialog_config.threshold_value as u32;
+                                                            ui.horizontal(|ui| {
+                                                                dirty |= ui.add(egui::Slider::new(&mut t, 0..=255)).changed();
+                                                                if t == 0 {
+                                                                    ui.label(egui::RichText::new("Auto").size(11.0).color(theme::TEXT_MUTED));
+                                                                }
+                                                            });
+                                                            self.png_dialog_config.threshold_value = t as u8;
+                                                            ui.end_row();
                                                         }
-                                                    });
-                                                    self.png_dialog_config.threshold_value = t as u8;
-                                                    ui.end_row();
-                                                }
-                                                PngImportMode::CrosshatchShading => {
-                                                    ui.label("Tone Levels:");
-                                                    dirty |= ui
-                                                        .add(egui::Slider::new(
-                                                            &mut self.png_dialog_config.shade_levels,
-                                                            2..=6,
-                                                        ))
-                                                        .changed();
-                                                    ui.end_row();
 
-                                                    ui.label("Hatch Spacing:");
-                                                    dirty |= ui
-                                                        .add(
-                                                            egui::Slider::new(
-                                                                &mut self
-                                                                    .png_dialog_config
-                                                                    .shade_spacing_mm,
-                                                                0.4..=5.0,
-                                                            )
-                                                            .suffix(" mm"),
-                                                        )
-                                                        .changed();
-                                                    ui.end_row();
-                                                }
-                                                PngImportMode::ScanlineWave => {
-                                                    ui.label("Lines:");
-                                                    dirty |= ui
-                                                        .add(egui::Slider::new(
-                                                            &mut self.png_dialog_config.wave_lines,
-                                                            10..=150,
-                                                        ))
-                                                        .changed();
-                                                    ui.end_row();
-
-                                                    ui.label("Amplitude:");
-                                                    dirty |= ui
-                                                        .add(egui::Slider::new(
-                                                            &mut self
-                                                                .png_dialog_config
-                                                                .wave_amplitude,
-                                                            0.2..=3.5,
-                                                        ))
-                                                        .changed();
-                                                    ui.end_row();
-
-                                                    ui.label("Frequency:");
-                                                    dirty |= ui
-                                                        .add(egui::Slider::new(
-                                                            &mut self
-                                                                .png_dialog_config
-                                                                .wave_frequency,
-                                                            0.1..=2.0,
-                                                        ))
-                                                        .changed();
-                                                    ui.end_row();
-                                                }
-                                            }
-
-                                            if matches!(
-                                                self.png_dialog_config.mode,
-                                                PngImportMode::EdgeDetection
-                                                    | PngImportMode::Monochrome
-                                                    | PngImportMode::Centerlines
-                                            ) {
-                                                ui.label("Simplify:");
-                                                dirty |= ui
-                                                    .add(
-                                                        egui::DragValue::new(
-                                                            &mut self
-                                                                .png_dialog_config
-                                                                .simplify_epsilon,
-                                                        )
-                                                        .speed(0.1)
-                                                        .range(0.1..=10.0)
-                                                        .suffix(" px"),
-                                                    )
-                                                    .changed();
-                                                ui.end_row();
-
-                                                ui.label("Min Length:");
-                                                dirty |= ui
-                                                    .add(
-                                                        egui::DragValue::new(
-                                                            &mut self
-                                                                .png_dialog_config
-                                                                .min_contour_len,
-                                                        )
-                                                        .speed(1)
-                                                        .range(2..=200)
-                                                        .suffix(" pts"),
-                                                    )
-                                                    .changed();
-                                                ui.end_row();
-                                            }
-                                        });
-
-                                    if self.png_dialog_config.mode == PngImportMode::Monochrome {
-                                        ui.add_space(4.0);
-                                        dirty |= ui
-                                            .checkbox(
-                                                &mut self.png_dialog_config.fill_enabled,
-                                                "Fill closed contours with hatch",
-                                            )
-                                            .changed();
-                                        if self.png_dialog_config.fill_enabled {
-                                            ui.indent("png_fill_indent", |ui| {
-                                                ui.horizontal(|ui| {
-                                                    ui.label("Spacing:");
-                                                    dirty |= ui
-                                                        .add(
-                                                            egui::DragValue::new(
-                                                                &mut self
-                                                                    .png_dialog_config
-                                                                    .fill_spacing,
-                                                            )
-                                                            .speed(0.05)
-                                                            .range(0.1..=10.0)
-                                                            .suffix(" mm"),
-                                                        )
-                                                        .changed();
-                                                    ui.label("Angle:");
-                                                    dirty |= ui
-                                                        .add(
-                                                            egui::DragValue::new(
-                                                                &mut self
-                                                                    .png_dialog_config
-                                                                    .fill_angle_deg,
-                                                            )
-                                                            .speed(1.0)
-                                                            .range(0.0..=180.0)
-                                                            .suffix("°"),
-                                                        )
-                                                        .changed();
-                                                });
-                                                dirty |= ui
-                                                    .checkbox(
-                                                        &mut self
-                                                            .png_dialog_config
-                                                            .fill_cross_hatch,
-                                                        "Cross-hatch",
-                                                    )
-                                                    .changed();
-                                            });
-                                        }
-                                    }
-                                });
-
-                                ui.add_space(6.0);
-                                theme::card_frame().show(ui, |ui| {
-                                    theme::section_title(ui, "Pre-Processing");
-                                    egui::Grid::new("png_pre_grid")
-                                        .num_columns(2)
-                                        .spacing([12.0, 6.0])
-                                        .show(ui, |ui| {
-                                            ui.label("Blur / Denoise:");
-                                            dirty |= ui
-                                                .add(
-                                                    egui::Slider::new(
-                                                        &mut self.png_dialog_config.blur_sigma,
-                                                        0.0..=4.0,
-                                                    )
-                                                    .suffix(" px"),
-                                                )
-                                                .changed();
-                                            ui.end_row();
-
-                                            ui.label("Contrast:");
-                                            dirty |= ui
-                                                .add(egui::Slider::new(
-                                                    &mut self.png_dialog_config.contrast,
-                                                    0.3..=3.0,
-                                                ))
-                                                .changed();
-                                            ui.end_row();
-
-                                            ui.label("Brightness:");
-                                            dirty |= ui
-                                                .add(egui::Slider::new(
-                                                    &mut self.png_dialog_config.brightness,
-                                                    -100..=100,
-                                                ))
-                                                .changed();
-                                            ui.end_row();
-
-                                            ui.label("Max Size:");
-                                            let max_label =
-                                                if self.png_dialog_config.max_dimension == 0 {
-                                                    "Full".to_string()
-                                                } else {
-                                                    format!("{} px", self.png_dialog_config.max_dimension)
-                                                };
-                                            egui::ComboBox::from_id_salt("png_max_dim")
-                                                .selected_text(max_label)
-                                                .show_ui(ui, |ui| {
-                                                    for &(val, lbl) in &[
-                                                        (512u32, "512 px (Fast)"),
-                                                        (1024, "1024 px"),
-                                                        (2048, "2048 px"),
-                                                        (0, "Full Resolution"),
-                                                    ] {
-                                                        if ui
-                                                            .selectable_label(
-                                                                self.png_dialog_config.max_dimension
-                                                                    == val,
-                                                                lbl,
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            self.png_dialog_config.max_dimension =
-                                                                val;
-                                                            dirty = true;
+                                                        if self.png_dialog_config.mode == PngImportMode::Centerlines {
+                                                            ui.label("Spur Prune:");
+                                                            dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.spur_prune_px, 0..=16).suffix(" px")).changed();
+                                                            ui.end_row();
                                                         }
                                                     }
-                                                });
-                                            ui.end_row();
-                                        });
-                                    dirty |= ui
-                                        .checkbox(
-                                            &mut self.png_dialog_config.invert,
-                                            "Invert brightness (light artwork on dark bg)",
-                                        )
-                                        .changed();
-                                });
+                                                    PngImportMode::CrosshatchShading => {
+                                                        ui.label("Tone Levels:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.shade_levels, 2..=6)).changed();
+                                                        ui.end_row();
+                                                        ui.label("Spacing:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.shade_spacing_mm, 0.4..=5.0).suffix(" mm")).changed();
+                                                        ui.end_row();
+                                                        ui.label("Base Angle:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.hatch_base_angle_deg, 0.0..=180.0).suffix("°")).changed();
+                                                        ui.end_row();
+                                                        ui.label("Bridge Gaps:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.hatch_gap_bridge_px, 0.0..=10.0).suffix(" px")).changed();
+                                                        ui.end_row();
+                                                    }
+                                                    PngImportMode::ScanlineWave => {
+                                                        ui.label("Lines:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.wave_lines, 10..=180)).changed();
+                                                        ui.end_row();
+                                                        ui.label("Amplitude:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.wave_amplitude, 0.2..=3.5)).changed();
+                                                        ui.end_row();
+                                                        ui.label("Frequency:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.wave_frequency, 0.1..=2.2)).changed();
+                                                        ui.end_row();
+                                                        ui.label("Angle:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.wave_angle_deg, -90.0..=90.0).suffix("°")).changed();
+                                                        ui.end_row();
+                                                        ui.label("Background:");
+                                                        dirty |= ui.checkbox(&mut self.png_dialog_config.wave_skip_white, "Lift pen on white").changed();
+                                                        ui.end_row();
+                                                        if self.png_dialog_config.wave_skip_white {
+                                                            ui.label("White Cutoff:");
+                                                            dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.wave_white_cutoff, 0.01..=0.35)).changed();
+                                                            ui.end_row();
+                                                        } else {
+                                                            ui.label("Serpentine:");
+                                                            dirty |= ui.checkbox(&mut self.png_dialog_config.wave_continuous, "Join rows (1 line)").changed();
+                                                            ui.end_row();
+                                                        }
+                                                    }
+                                                    PngImportMode::SpiralArt => {
+                                                        ui.label("Rings:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.spiral_rings, 15..=160)).changed();
+                                                        ui.end_row();
+                                                        ui.label("Amplitude:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.spiral_amplitude, 0.2..=2.5)).changed();
+                                                        ui.end_row();
+                                                        ui.label("Frequency:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.spiral_frequency, 0.2..=3.5)).changed();
+                                                        ui.end_row();
+                                                        ui.label("Shape:");
+                                                        dirty |= ui.checkbox(&mut self.png_dialog_config.spiral_circular_crop, "Circular crop").changed();
+                                                        ui.end_row();
+                                                        ui.label("Background:");
+                                                        dirty |= ui.checkbox(&mut self.png_dialog_config.spiral_skip_white, "Lift pen on white").changed();
+                                                        ui.end_row();
+                                                        if self.png_dialog_config.spiral_skip_white {
+                                                            ui.label("White Cutoff:");
+                                                            dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.spiral_white_cutoff, 0.01..=0.35)).changed();
+                                                            ui.end_row();
+                                                        }
+                                                    }
+                                                    PngImportMode::StippleTsp => {
+                                                        ui.label("Points:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.stipple_count, 100..=5000)).changed();
+                                                        ui.end_row();
+                                                        ui.label("Relax:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.stipple_relax_iters, 0..=5).suffix(" passes")).changed();
+                                                        ui.end_row();
+                                                        ui.label("Tour:");
+                                                        dirty |= ui.checkbox(&mut self.png_dialog_config.stipple_tsp_connect, "1-line TSP tour").changed();
+                                                        ui.end_row();
+                                                        if !self.png_dialog_config.stipple_tsp_connect {
+                                                            ui.label("Dot Radius:");
+                                                            dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.stipple_dot_mm, 0.15..=2.5).suffix(" mm")).changed();
+                                                            ui.end_row();
+                                                        }
+                                                    }
+                                                    PngImportMode::HalftoneDots => {
+                                                        ui.label("Dot Shape:");
+                                                        egui::ComboBox::from_id_salt("png_halftone_shape")
+                                                            .selected_text(self.png_dialog_config.halftone_shape.name())
+                                                            .show_ui(ui, |ui| {
+                                                                for sh in HalftoneShape::all() {
+                                                                    if ui.selectable_label(self.png_dialog_config.halftone_shape == *sh, sh.name()).clicked() {
+                                                                        self.png_dialog_config.halftone_shape = *sh;
+                                                                        dirty = true;
+                                                                    }
+                                                                }
+                                                            });
+                                                        ui.end_row();
+                                                        ui.label("Grid Spacing:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.halftone_spacing_mm, 0.8..=8.0).suffix(" mm")).changed();
+                                                        ui.end_row();
+                                                        ui.label("Grid Angle:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.halftone_angle_deg, 0.0..=90.0).suffix("°")).changed();
+                                                        ui.end_row();
+                                                        ui.label("Layout:");
+                                                        dirty |= ui.checkbox(&mut self.png_dialog_config.halftone_stagger, "Hex stagger").changed();
+                                                        ui.end_row();
+                                                    }
+                                                    PngImportMode::FlowField => {
+                                                        ui.label("Strokes:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.flow_num_strokes, 100..=2500)).changed();
+                                                        ui.end_row();
+                                                        ui.label("Max Length:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.flow_max_len_mm, 4.0..=60.0).suffix(" mm")).changed();
+                                                        ui.end_row();
+                                                        ui.label("Step Size:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.flow_step_mm, 0.25..=2.5).suffix(" mm")).changed();
+                                                        ui.end_row();
+                                                        ui.label("Ink Depletion:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.flow_ink_weight, 0.15..=0.95)).changed();
+                                                        ui.end_row();
+                                                    }
+                                                    PngImportMode::PosterizeBands => {
+                                                        ui.label("Tone Bands:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.posterize_levels, 2..=6)).changed();
+                                                        ui.end_row();
+                                                        ui.label("Fill Bands:");
+                                                        dirty |= ui.checkbox(&mut self.png_dialog_config.posterize_hatch_fill, "Alternating hatch").changed();
+                                                        ui.end_row();
+                                                        if self.png_dialog_config.posterize_hatch_fill {
+                                                            ui.label("Hatch Space:");
+                                                            dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.posterize_hatch_spacing_mm, 0.5..=5.0).suffix(" mm")).changed();
+                                                            ui.end_row();
+                                                        }
+                                                    }
+                                                }
 
-                                ui.add_space(6.0);
-                                theme::card_frame().show(ui, |ui| {
-                                    theme::section_title(ui, "Output Size");
-                                    dirty |= ui
-                                        .checkbox(
-                                            &mut self.png_dialog_config.use_target_width,
-                                            "Fit to target width (mm)",
-                                        )
-                                        .changed();
-                                    if self.png_dialog_config.use_target_width {
-                                        ui.horizontal(|ui| {
-                                            ui.label("Width:");
+                                                if matches!(
+                                                    self.png_dialog_config.mode,
+                                                    PngImportMode::EdgeDetection
+                                                        | PngImportMode::Monochrome
+                                                        | PngImportMode::Centerlines
+                                                        | PngImportMode::PosterizeBands
+                                                ) {
+                                                    ui.label("Simplify:");
+                                                    dirty |= ui.add(
+                                                        egui::DragValue::new(&mut self.png_dialog_config.simplify_epsilon)
+                                                            .speed(0.1)
+                                                            .range(0.1..=10.0)
+                                                            .suffix(" px"),
+                                                    ).changed();
+                                                    ui.end_row();
+
+                                                    ui.label("Min Points:");
+                                                    dirty |= ui.add(
+                                                        egui::DragValue::new(&mut self.png_dialog_config.min_contour_len)
+                                                            .speed(1)
+                                                            .range(2..=200)
+                                                            .suffix(" pts"),
+                                                    ).changed();
+                                                    ui.end_row();
+                                                }
+                                            });
+
+                                        if self.png_dialog_config.mode == PngImportMode::Monochrome {
+                                            ui.add_space(4.0);
+                                            dirty |= ui.checkbox(&mut self.png_dialog_config.fill_enabled, "Fill closed contours with hatch").changed();
+                                            if self.png_dialog_config.fill_enabled {
+                                                ui.indent("png_fill_indent", |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Spacing:");
+                                                        dirty |= ui.add(
+                                                            egui::DragValue::new(&mut self.png_dialog_config.fill_spacing)
+                                                                .speed(0.05)
+                                                                .range(0.1..=10.0)
+                                                                .suffix(" mm"),
+                                                        ).changed();
+                                                        ui.label("Angle:");
+                                                        dirty |= ui.add(
+                                                            egui::DragValue::new(&mut self.png_dialog_config.fill_angle_deg)
+                                                                .speed(1.0)
+                                                                .range(0.0..=180.0)
+                                                                .suffix("°"),
+                                                        ).changed();
+                                                    });
+                                                    dirty |= ui.checkbox(&mut self.png_dialog_config.fill_cross_hatch, "Cross-hatch").changed();
+                                                });
+                                            }
+                                        }
+
+                                        if self.png_dialog_config.mode.is_tonal() {
+                                            ui.add_space(4.0);
                                             dirty |= ui
-                                                .add(
-                                                    egui::DragValue::new(
-                                                        &mut self
-                                                            .png_dialog_config
-                                                            .target_width_mm,
-                                                    )
-                                                    .speed(1.0)
-                                                    .range(5.0..=1000.0)
-                                                    .suffix(" mm"),
+                                                .checkbox(
+                                                    &mut self.png_dialog_config.overlay_edges,
+                                                    "Overlay crisp edge outlines",
                                                 )
+                                                .on_hover_text("Add Canny contours on top of tonal shading")
                                                 .changed();
-                                        });
-                                    } else {
-                                        ui.horizontal(|ui| {
-                                            ui.label("Scale:");
-                                            dirty |= ui
-                                                .add(
-                                                    egui::DragValue::new(
-                                                        &mut self.png_dialog_config.pixel_to_mm,
-                                                    )
-                                                    .speed(0.01)
-                                                    .range(0.01..=10.0)
-                                                    .suffix(" mm/px"),
-                                                )
-                                                .changed();
-                                        });
+                                        }
+                                    });
+
+                                    ui.add_space(6.0);
+
+                                    // 3. Tone & Transform
+                                    theme::card_frame().show(ui, |ui| {
+                                        egui::CollapsingHeader::new("Tone & Transform")
+                                            .default_open(false)
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    let deg = (self.png_dialog_config.rotate_90 % 4) as u16 * 90;
+                                                    if ui.button(format!("Rot {}°", deg)).clicked() {
+                                                        self.png_dialog_config.rotate_90 = (self.png_dialog_config.rotate_90 + 1) % 4;
+                                                        orient_changed = true;
+                                                        dirty = true;
+                                                    }
+                                                    if ui.selectable_label(self.png_dialog_config.flip_h, "Flip H").clicked() {
+                                                        self.png_dialog_config.flip_h = !self.png_dialog_config.flip_h;
+                                                        orient_changed = true;
+                                                        dirty = true;
+                                                    }
+                                                    if ui.selectable_label(self.png_dialog_config.flip_v, "Flip V").clicked() {
+                                                        self.png_dialog_config.flip_v = !self.png_dialog_config.flip_v;
+                                                        orient_changed = true;
+                                                        dirty = true;
+                                                    }
+                                                });
+                                                ui.horizontal(|ui| {
+                                                    dirty |= ui.checkbox(&mut self.png_dialog_config.auto_levels, "Auto Levels").changed();
+                                                    dirty |= ui.checkbox(&mut self.png_dialog_config.invert, "Invert").changed();
+                                                });
+                                                egui::Grid::new("png_pre_grid")
+                                                    .num_columns(2)
+                                                    .spacing([10.0, 5.0])
+                                                    .show(ui, |ui| {
+                                                        ui.label("Brightness:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.brightness, -100..=100)).changed();
+                                                        ui.end_row();
+                                                        ui.label("Contrast:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.contrast, 0.3..=3.0)).changed();
+                                                        ui.end_row();
+                                                        ui.label("Gamma:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.gamma, 0.3..=2.5)).changed();
+                                                        ui.end_row();
+                                                        ui.label("Black Cut:");
+                                                        let mut bp = self.png_dialog_config.black_point as u32;
+                                                        if ui.add(egui::Slider::new(&mut bp, 0..=200)).changed() {
+                                                            self.png_dialog_config.black_point = (bp as u8).min(self.png_dialog_config.white_point.saturating_sub(2));
+                                                            dirty = true;
+                                                        }
+                                                        ui.end_row();
+                                                        ui.label("White Cut:");
+                                                        let mut wp = self.png_dialog_config.white_point as u32;
+                                                        if ui.add(egui::Slider::new(&mut wp, 55..=255)).changed() {
+                                                            self.png_dialog_config.white_point = (wp as u8).max(self.png_dialog_config.black_point.saturating_add(2));
+                                                            dirty = true;
+                                                        }
+                                                        ui.end_row();
+                                                        ui.label("Blur:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.blur_sigma, 0.0..=4.0).suffix(" px")).changed();
+                                                        ui.end_row();
+                                                        ui.label("Max Size:");
+                                                        let max_label = if self.png_dialog_config.max_dimension == 0 {
+                                                            "Full".to_string()
+                                                        } else {
+                                                            format!("{} px", self.png_dialog_config.max_dimension)
+                                                        };
+                                                        egui::ComboBox::from_id_salt("png_max_dim")
+                                                            .selected_text(max_label)
+                                                            .show_ui(ui, |ui| {
+                                                                for &(val, lbl) in &[
+                                                                    (512u32, "512 px (Fast)"),
+                                                                    (1024, "1024 px"),
+                                                                    (2048, "2048 px"),
+                                                                    (0, "Full Resolution"),
+                                                                ] {
+                                                                    if ui.selectable_label(self.png_dialog_config.max_dimension == val, lbl).clicked() {
+                                                                        self.png_dialog_config.max_dimension = val;
+                                                                        dirty = true;
+                                                                    }
+                                                                }
+                                                            });
+                                                        ui.end_row();
+                                                    });
+                                            });
+                                    });
+
+                                    ui.add_space(6.0);
+
+                                    // 4. Path Cleanup & Output Size
+                                    theme::card_frame().show(ui, |ui| {
+                                        egui::CollapsingHeader::new("Path Cleanup & Size")
+                                            .default_open(true)
+                                            .show(ui, |ui| {
+                                                dirty |= ui.checkbox(&mut self.png_dialog_config.use_target_width, "Fit to target width (mm)").changed();
+                                                if self.png_dialog_config.use_target_width {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Width:");
+                                                        dirty |= ui.add(
+                                                            egui::DragValue::new(&mut self.png_dialog_config.target_width_mm)
+                                                                .speed(1.0)
+                                                                .range(5.0..=1000.0)
+                                                                .suffix(" mm"),
+                                                        ).changed();
+                                                        if ui.button("Fit Bed").clicked() {
+                                                            self.png_dialog_config.target_width_mm = (self.state.gcode_config.bed_width - 20.0).max(20.0);
+                                                            dirty = true;
+                                                        }
+                                                    });
+                                                } else {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Scale:");
+                                                        dirty |= ui.add(
+                                                            egui::DragValue::new(&mut self.png_dialog_config.pixel_to_mm)
+                                                                .speed(0.01)
+                                                                .range(0.01..=10.0)
+                                                                .suffix(" mm/px"),
+                                                        ).changed();
+                                                    });
+                                                }
+                                                ui.add_space(4.0);
+                                                egui::Grid::new("png_cleanup_grid")
+                                                    .num_columns(2)
+                                                    .spacing([10.0, 5.0])
+                                                    .show(ui, |ui| {
+                                                        ui.label("Smoothness:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.smooth_iterations, 0..=4).suffix(" passes")).changed();
+                                                        ui.end_row();
+                                                        ui.label("Join Gaps:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.join_gap_mm, 0.0..=5.0).suffix(" mm")).changed();
+                                                        ui.end_row();
+                                                        ui.label("Min Path:");
+                                                        dirty |= ui.add(egui::Slider::new(&mut self.png_dialog_config.min_path_mm, 0.0..=5.0).suffix(" mm")).changed();
+                                                        ui.end_row();
+                                                    });
+                                                dirty |= ui.checkbox(&mut self.png_dialog_config.optimize_order, "Optimize travel order").changed();
+                                            });
+                                    });
+                                });
+                            },
+                        );
+
+                        ui.separator();
+
+                        // Right Column: Interactive Zoom/Pan Preview & Live Plottability Stats
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(right_w, body_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_max_width(right_w);
+                                ui.set_max_height(body_h);
+                                ui.horizontal_wrapped(|ui| {
+                                    for &(view, lbl) in &[
+                                        (PngPreviewView::Overlay, "Overlay"),
+                                        (PngPreviewView::Traced, "Traced"),
+                                        (PngPreviewView::SideBySide, "Side-by-Side"),
+                                        (PngPreviewView::Preprocessed, "Preprocessed"),
+                                        (PngPreviewView::Source, "Source"),
+                                    ] {
+                                        if ui.selectable_label(self.png_preview_view == view, lbl).clicked() {
+                                            self.png_preview_view = view;
+                                        }
+                                    }
+                                    ui.separator();
+                                    ui.checkbox(&mut self.png_preview_paper_bg, "Paper")
+                                        .on_hover_text("Preview dark ink on white plotter paper");
+                                    ui.checkbox(&mut self.png_preview_show_travels, "Travels")
+                                        .on_hover_text("Show pen-up rapid travel moves");
+                                    if ui.button("Reset View").clicked() {
+                                        self.png_preview_zoom = 1.0;
+                                        self.png_preview_pan = Vec2::ZERO;
                                     }
                                 });
-                            });
 
-                        // Right column: Live Preview
-                        cols[1].vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .selectable_label(
-                                        self.png_preview_view == PngPreviewView::Overlay,
-                                        "Overlay",
-                                    )
-                                    .clicked()
-                                {
-                                    self.png_preview_view = PngPreviewView::Overlay;
+                                ui.add_space(4.0);
+                                let stats_h = 24.0;
+                                let avail_w = ui.available_width().max(120.0);
+                                let avail_h = (ui.available_height() - stats_h - 6.0).max(120.0);
+                                let (resp, painter) =
+                                    ui.allocate_painter(Vec2::new(avail_w, avail_h), Sense::click_and_drag());
+                            let box_rect = resp.rect;
+
+                            // Zoom & Pan interactions inside Studio preview
+                            if resp.double_clicked() {
+                                self.png_preview_zoom = 1.0;
+                                self.png_preview_pan = Vec2::ZERO;
+                            }
+                            if resp.dragged() {
+                                self.png_preview_pan += resp.drag_delta();
+                            }
+                            if resp.hovered() {
+                                let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+                                if scroll_y.abs() > 0.1 {
+                                    let factor = (1.0 + scroll_y * 0.0025).clamp(0.7, 1.4);
+                                    self.png_preview_zoom = (self.png_preview_zoom * factor).clamp(0.5, 12.0);
                                 }
-                                if ui
-                                    .selectable_label(
-                                        self.png_preview_view == PngPreviewView::Traced,
-                                        "Traced",
-                                    )
-                                    .clicked()
-                                {
-                                    self.png_preview_view = PngPreviewView::Traced;
+                            }
+
+                            let paper_mode = self.png_preview_paper_bg
+                                && matches!(self.png_preview_view, PngPreviewView::Traced | PngPreviewView::SideBySide);
+                            let bg_col = if paper_mode {
+                                Color32::from_rgb(248, 246, 240)
+                            } else {
+                                theme::BG_CANVAS
+                            };
+                            painter.rect_filled(box_rect, Rounding::same(8.0), bg_col);
+
+                            let (world_w, world_h) = (
+                                self.png_preview_world_size.0.max(0.1),
+                                self.png_preview_world_size.1.max(0.1),
+                            );
+                            let aspect = (world_w as f32) / (world_h as f32);
+
+                            let fit_rect_in = |region: Rect| -> Rect {
+                                let inner = region.shrink(14.0);
+                                let mut dw = inner.width().max(1.0);
+                                let mut dh = dw / aspect;
+                                if dh > inner.height().max(1.0) {
+                                    dh = inner.height().max(1.0);
+                                    dw = dh * aspect;
                                 }
-                                if ui
-                                    .selectable_label(
-                                        self.png_preview_view == PngPreviewView::Source,
-                                        "Source",
-                                    )
-                                    .clicked()
-                                {
-                                    self.png_preview_view = PngPreviewView::Source;
+                                let z = self.png_preview_zoom;
+                                let center = inner.center() + self.png_preview_pan;
+                                Rect::from_center_size(center, Vec2::new(dw * z, dh * z))
+                            };
+
+                            let draw_paths_in = |p: &egui::Painter, rect: Rect, dark_ink: bool| {
+                                let stroke_col = if dark_ink {
+                                    Color32::from_rgb(24, 28, 36)
+                                } else {
+                                    theme::ACCENT_HOVER
+                                };
+                                let path_stroke = Stroke::new(1.15_f32, stroke_col);
+                                let travel_stroke = Stroke::new(0.75_f32, Color32::from_rgba_unmultiplied(230, 80, 70, 115));
+
+                                let to_screen = |pt: Point| -> Pos2 {
+                                    let u = (pt.x / world_w) as f32;
+                                    let v = (pt.y / world_h) as f32;
+                                    Pos2::new(rect.left() + u * rect.width(), rect.bottom() - v * rect.height())
+                                };
+
+                                if self.png_preview_show_travels && self.png_preview_paths.len() > 1 {
+                                    for w in self.png_preview_paths.windows(2) {
+                                        if let (Some(&end_pt), Some(&start_pt)) = (w[0].points.last(), w[1].points.first()) {
+                                            p.line_segment([to_screen(end_pt), to_screen(start_pt)], travel_stroke);
+                                        }
+                                    }
                                 }
 
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                for path in &self.png_preview_paths {
+                                    if path.points.len() < 2 {
+                                        continue;
+                                    }
+                                    let mut pts: Vec<Pos2> = path.points.iter().map(|&pt| to_screen(pt)).collect();
+                                    if path.closed && pts.len() > 2 {
+                                        pts.push(pts[0]);
+                                    }
+                                    p.add(Shape::line(pts, path_stroke));
+                                }
+                            };
+
+                            match self.png_preview_view {
+                                PngPreviewView::SideBySide => {
+                                    let mid_x = box_rect.center().x;
+                                    let left_box = Rect::from_min_max(box_rect.min, Pos2::new(mid_x - 2.0, box_rect.max.y));
+                                    let right_box = Rect::from_min_max(Pos2::new(mid_x + 2.0, box_rect.min.y), box_rect.max);
+
+                                    let left_clip = painter.with_clip_rect(left_box);
+                                    left_clip.rect_filled(left_box, Rounding::ZERO, theme::BG_CANVAS);
+                                    let l_rect = fit_rect_in(left_box);
+                                    if let Some(ref tex) = self.png_source_texture {
+                                        left_clip.image(tex.id(), l_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                                    }
+                                    left_clip.text(left_box.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, "Source", egui::FontId::proportional(11.0), theme::TEXT_MUTED);
+
+                                    let right_clip = painter.with_clip_rect(right_box);
+                                    let r_rect = fit_rect_in(right_box);
+                                    draw_paths_in(&right_clip, r_rect, self.png_preview_paper_bg);
+                                    right_clip.text(right_box.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, "Plottable Vectors", egui::FontId::proportional(11.0), theme::TEXT_MUTED);
+
+                                    painter.line_segment([Pos2::new(mid_x, box_rect.top()), Pos2::new(mid_x, box_rect.bottom())], Stroke::new(1.5_f32, theme::BORDER_SUBTLE));
+                                }
+                                _ => {
+                                    let clipped = painter.with_clip_rect(box_rect);
+                                    let preview_rect = fit_rect_in(box_rect);
+
+                                    match self.png_preview_view {
+                                        PngPreviewView::Source => {
+                                            if let Some(ref tex) = self.png_source_texture {
+                                                clipped.image(tex.id(), preview_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                                            }
+                                        }
+                                        PngPreviewView::Preprocessed => {
+                                            if let Some(ref tex) = self.png_preprocessed_texture {
+                                                clipped.image(tex.id(), preview_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                                            }
+                                        }
+                                        PngPreviewView::Overlay => {
+                                            if let Some(ref tex) = self.png_source_texture {
+                                                clipped.image(tex.id(), preview_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::from_rgba_unmultiplied(255, 255, 255, 95));
+                                            }
+                                            if self.png_preview_paths.is_empty() && !self.png_preview_running {
+                                                clipped.text(box_rect.center(), Align2::CENTER_CENTER, "No paths extracted — adjust Threshold, Invert, or Mode", egui::FontId::proportional(12.5), theme::TEXT_MUTED);
+                                            } else {
+                                                draw_paths_in(&clipped, preview_rect, false);
+                                            }
+                                        }
+                                        PngPreviewView::Traced => {
+                                            if self.png_preview_paths.is_empty() && !self.png_preview_running {
+                                                let col = if self.png_preview_paper_bg { Color32::from_gray(90) } else { theme::TEXT_MUTED };
+                                                clipped.text(box_rect.center(), Align2::CENTER_CENTER, "No paths extracted — adjust Threshold, Invert, or Mode", egui::FontId::proportional(12.5), col);
+                                            } else {
+                                                draw_paths_in(&clipped, preview_rect, self.png_preview_paper_bg);
+                                            }
+                                        }
+                                        PngPreviewView::SideBySide => {}
+                                    }
+                                }
+                            }
+
+                            painter.rect_stroke(box_rect, Rounding::same(8.0), Stroke::new(1.0_f32, theme::BORDER_SUBTLE));
+
+                            // Live Plottability Stats Bar
+                            ui.add_space(2.0);
+                            let p_count = self.png_preview_paths.len();
+                            let lifts = p_count.saturating_sub(1);
+                            let stats_text = if let Some(ref est) = self.png_preview_estimate {
+                                format!(
+                                    "{} paths ({} lifts) | {:.2} m | Est: {} | {:.0}×{:.0} mm",
+                                    p_count,
+                                    lifts,
+                                    est.ink_length_m,
+                                    est.total_time_formatted(),
+                                    world_w,
+                                    world_h
+                                )
+                            } else {
+                                format!("{} paths ({} lifts) | {:.0}×{:.0} mm", p_count, lifts, world_w, world_h)
+                            };
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(ui.available_width(), stats_h),
+                                Layout::right_to_left(Align::Center),
+                                |ui| {
                                     if self.png_preview_running {
                                         ui.add(egui::Spinner::new());
                                     }
-                                    let p_count = self.png_preview_paths.len();
-                                    let pt_count: usize = self
-                                        .png_preview_paths
-                                        .iter()
-                                        .map(|p| p.points.len())
-                                        .sum();
                                     ui.label(
-                                        egui::RichText::new(format!(
-                                            "{} paths | {} pts",
-                                            p_count, pt_count
-                                        ))
-                                        .size(11.5)
-                                        .color(theme::TEXT_MUTED),
-                                    );
-                                });
-                            });
-
-                            ui.add_space(4.0);
-                            let avail = ui.available_size();
-                            let (resp, painter) =
-                                ui.allocate_painter(avail, egui::Sense::hover());
-                            let box_rect = resp.rect;
-                            painter.rect_filled(box_rect, Rounding::same(8.0), theme::BG_CANVAS);
-                            painter.rect_stroke(
-                                box_rect,
-                                Rounding::same(8.0),
-                                Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                                        egui::RichText::new(format!("{:.1}x", self.png_preview_zoom))
+                                            .size(11.0)
+                                            .color(theme::TEXT_MUTED),
+                                    )
+                                    .on_hover_text("Drag to pan, scroll wheel to zoom, double-click to reset");
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(stats_text)
+                                                    .size(11.0)
+                                                    .color(theme::TEXT_MUTED),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                },
                             );
+                        },
+                    );
+                },
+            );
 
-                            let inner = box_rect.shrink(12.0);
-                            let aspect = (img_w as f32).max(1.0) / (img_h as f32).max(1.0);
-                            let mut draw_w = inner.width().max(1.0);
-                            let mut draw_h = draw_w / aspect;
-                            if draw_h > inner.height().max(1.0) {
-                                draw_h = inner.height().max(1.0);
-                                draw_w = draw_h * aspect;
-                            }
-                            let preview_rect =
-                                Rect::from_center_size(inner.center(), Vec2::new(draw_w, draw_h));
-
-                            if self.png_preview_view != PngPreviewView::Traced {
-                                if let Some(ref tex) = self.png_source_texture {
-                                    let tint = if self.png_preview_view == PngPreviewView::Overlay {
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 95)
-                                    } else {
-                                        Color32::WHITE
-                                    };
-                                    painter.image(
-                                        tex.id(),
-                                        preview_rect,
-                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                        tint,
-                                    );
-                                }
-                            }
-
-                            if self.png_preview_view != PngPreviewView::Source {
-                                if self.png_preview_paths.is_empty() && !self.png_preview_running {
-                                    painter.text(
-                                        box_rect.center(),
-                                        Align2::CENTER_CENTER,
-                                        "No paths extracted — try adjusting Threshold or Canny sliders",
-                                        egui::FontId::proportional(12.5),
-                                        theme::TEXT_MUTED,
-                                    );
-                                } else {
-                                    let proc_max = self.png_dialog_config.max_dimension;
-                                    let (pw, ph) = if proc_max > 0 && img_w.max(img_h) > proc_max {
-                                        let r = proc_max as f64 / img_w.max(img_h) as f64;
-                                        (
-                                            (img_w as f64 * r).round().max(1.0),
-                                            (img_h as f64 * r).round().max(1.0),
-                                        )
-                                    } else {
-                                        (img_w as f64, img_h as f64)
-                                    };
-                                    let scale_mm = if self.png_dialog_config.use_target_width
-                                        && self.png_dialog_config.target_width_mm > 0.0
-                                    {
-                                        self.png_dialog_config.target_width_mm / pw
-                                    } else {
-                                        self.png_dialog_config.pixel_to_mm.max(0.001)
-                                    };
-                                    let world_w = (pw * scale_mm).max(0.1);
-                                    let world_h = (ph * scale_mm).max(0.1);
-
-                                    let path_stroke = Stroke::new(1.25_f32, theme::ACCENT_HOVER);
-                                    for path in &self.png_preview_paths {
-                                        if path.points.len() < 2 {
-                                            continue;
-                                        }
-                                        let mut pts: Vec<Pos2> = path
-                                            .points
-                                            .iter()
-                                            .map(|pt| {
-                                                let u = (pt.x / world_w) as f32;
-                                                let v = (pt.y / world_h) as f32;
-                                                Pos2::new(
-                                                    preview_rect.left() + u * preview_rect.width(),
-                                                    preview_rect.bottom()
-                                                        - v * preview_rect.height(),
-                                                )
-                                            })
-                                            .collect();
-                                        if path.closed && pts.len() > 2 {
-                                            pts.push(pts[0]);
-                                        }
-                                        painter.add(Shape::line(pts, path_stroke));
-                                    }
-                                }
-                            }
-                        });
-                    });
-                });
-
+                if orient_changed {
+                    self.png_source_texture = None;
+                }
                 if dirty {
+                    self.png_preview_gen = self.png_preview_gen.wrapping_add(1);
                     self.png_preview_dirty = true;
+                    self.png_preview_debounce_until = Some(Instant::now() + Duration::from_millis(80));
                 }
 
-                ui.add_space(6.0);
+                ui.separator();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(theme::primary_button("Import to Canvas")).clicked() {
+                    let apply_label = if self.png_editing_element.is_some() {
+                        "Update on Canvas"
+                    } else {
+                        "Import to Canvas"
+                    };
+                    if ui
+                        .add_enabled(
+                            !self.png_preview_paths.is_empty(),
+                            theme::primary_button(apply_label),
+                        )
+                        .clicked()
+                    {
                         import_clicked = true;
+                    }
+                    if ui
+                        .add_enabled(!self.png_preview_paths.is_empty(), egui::Button::new("Export SVG..."))
+                        .on_hover_text("Save traced plotter paths directly as an SVG file")
+                        .clicked()
+                    {
+                        export_svg_clicked = true;
                     }
                     if ui.button("Cancel").clicked() {
                         cancel_clicked = true;
                     }
                 });
             });
+
+        if let Some(new_path) = choose_new_file {
+            let cfg = self.png_dialog_config.clone();
+            let editing = self.png_editing_element;
+            self.load_png_into_studio(&new_path, cfg, editing);
+            return;
+        }
+
+        if export_svg_clicked {
+            if let Some(save_path) = save_file_dialog("svg", "SVG Vector") {
+                let (w, h) = self.png_preview_world_size;
+                if let Err(e) = export_paths_to_svg(&self.png_preview_paths, w, h, &save_path) {
+                    self.error_message = format!("SVG export failed: {}", e);
+                    self.show_error = true;
+                } else {
+                    self.state.status = format!("Exported traced SVG to {}", save_path);
+                }
+            }
+        }
 
         if cancel_clicked {
             self.close_png_dialog();
@@ -1656,6 +2117,7 @@ impl PlotterApp {
                 self.state.save_snapshot();
             }
             self.state.png_config = self.png_dialog_config.clone();
+            let edit_target = self.png_editing_element;
 
             if !self.png_preview_dirty
                 && !self.png_preview_running
@@ -1663,15 +2125,23 @@ impl PlotterApp {
             {
                 let path = self.pending_png_path.clone().unwrap_or_default();
                 let paths = std::mem::take(&mut self.png_preview_paths);
-                let idx = self.state.add_file_source(paths, &path, InputType::Png);
-                if idx != usize::MAX {
-                    self.selected_element = Some(idx);
+                let cfg = self.png_dialog_config.clone();
+                if let Some(idx) = edit_target {
+                    if self.state.update_png_source(idx, paths, &path, cfg) {
+                        self.selected_element = Some(idx);
+                    }
+                } else {
+                    let idx = self.state.add_png_source(paths, &path, cfg);
+                    if idx != usize::MAX {
+                        self.selected_element = Some(idx);
+                    }
+                    self.needs_zoom_fit = true;
                 }
-                self.needs_zoom_fit = true;
                 self.close_png_dialog();
             } else {
                 let path = self.pending_png_path.take().unwrap_or_default();
                 self.importing_png_path = Some(path.clone());
+                self.png_importing_target = edit_target;
                 let config = self.png_dialog_config.clone();
                 let (tx, rx) = mpsc::channel();
                 self.png_import_rx = Some(rx);
@@ -1690,7 +2160,7 @@ impl PlotterApp {
         if !self.png_importing {
             return;
         }
-        egui::Window::new("Importing PNG")
+        egui::Window::new("Importing Image")
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -1698,7 +2168,7 @@ impl PlotterApp {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new());
                     ui.vertical(|ui| {
-                        ui.label("Tracing PNG into vector paths...");
+                        ui.label("Tracing image into vector paths...");
                         ui.label(
                             egui::RichText::new("Large images may take a moment.")
                                 .size(11.5)
@@ -1713,33 +2183,43 @@ impl PlotterApp {
             match rx.try_recv() {
                 Ok(Ok(paths)) => {
                     let png_path = self.importing_png_path.take().unwrap_or_default();
-                    let idx = self.state.add_file_source(paths, &png_path, InputType::Png);
-                    if idx != usize::MAX {
-                        self.selected_element = Some(idx);
+                    let target = self.png_importing_target.take();
+                    let cfg = self.state.png_config.clone();
+                    if let Some(idx) = target {
+                        if self.state.update_png_source(idx, paths, &png_path, cfg) {
+                            self.selected_element = Some(idx);
+                        }
+                    } else {
+                        let idx = self.state.add_png_source(paths, &png_path, cfg);
+                        if idx != usize::MAX {
+                            self.selected_element = Some(idx);
+                        }
+                        self.needs_zoom_fit = true;
                     }
-                    self.needs_zoom_fit = true;
                     self.png_importing = false;
                     self.png_import_rx = None;
                     self.png_import_handle = None;
                 }
                 Ok(Err(e)) => {
-                    self.error_message = format!("PNG import failed: {}", e);
+                    self.error_message = format!("Image import failed: {}", e);
                     self.show_error = true;
                     self.png_importing = false;
                     self.png_import_rx = None;
                     self.png_import_handle = None;
                     self.importing_png_path = None;
+                    self.png_importing_target = None;
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.error_message = String::from(
-                        "PNG import thread crashed — image may be too large or corrupt.",
+                        "Image import thread crashed — image may be too large or corrupt.",
                     );
                     self.show_error = true;
                     self.png_importing = false;
                     self.png_import_rx = None;
                     self.png_import_handle = None;
                     self.importing_png_path = None;
+                    self.png_importing_target = None;
                 }
             }
         }
@@ -2269,7 +2749,7 @@ impl PlotterApp {
                         }
                         ui.close_menu();
                     }
-                    if ui.button("Image (PNG/JPG)...").clicked() {
+                    if ui.button("Image Studio (PNG/JPG)...").clicked() {
                         if let Some(path) = open_file_dialog("png") {
                             self.open_png_import(&path);
                         }
@@ -2448,13 +2928,11 @@ impl PlotterApp {
                         }
                     }
                     if ui
-                        .button("+ Image")
-                        .on_hover_text("Import & trace a PNG/JPG/BMP/WebP image")
+                        .button("Image Studio")
+                        .on_hover_text("Open Image-to-Plottable Studio (10 vectorization modes)")
                         .clicked()
                     {
-                        if let Some(path) = open_file_dialog("png") {
-                            self.open_png_import(&path);
-                        }
+                        self.open_png_studio();
                     }
                     if ui
                         .button("+ Text")
@@ -3983,11 +4461,28 @@ impl PlotterApp {
                     });
                 }
                 SourceElement::File(ref fs) => {
-                    ui.label(
-                        egui::RichText::new(format!("{} source paths", fs.paths.len()))
-                            .size(11.0)
-                            .color(theme::TEXT_MUTED),
+                    let info = if matches!(fs.input_type, InputType::Png) {
+                        if let Some(ref cfg) = fs.png_config {
+                            format!("{} paths ({})", fs.paths.len(), cfg.mode.name())
+                        } else {
+                            format!("{} source paths", fs.paths.len())
+                        }
+                    } else {
+                        format!("{} source paths", fs.paths.len())
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(info)
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
+                        )
+                        .wrap(),
                     );
+                    if matches!(fs.input_type, InputType::Png) {
+                        if ui.button("Re-trace in Studio").clicked() {
+                            self.open_png_retrace(idx);
+                        }
+                    }
                 }
                 SourceElement::Drawing(ref de) => {
                     let pts: usize = de.paths.iter().map(|p| p.points.len()).sum();

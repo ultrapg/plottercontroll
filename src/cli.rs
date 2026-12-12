@@ -78,6 +78,18 @@ pub struct CliArgs {
     /// Print time and ink usage estimates
     #[arg(long = "stats")]
     pub stats: bool,
+
+    /// Image-to-plottable tracing mode (edges, monochrome, centerlines, crosshatch, wave, spiral, stipple, halftone, flow, posterize)
+    #[arg(long = "png-mode")]
+    pub png_mode: Option<String>,
+
+    /// Target output width in mm when importing raster images
+    #[arg(long = "png-width")]
+    pub png_width: Option<f64>,
+
+    /// Invert brightness before tracing raster images
+    #[arg(long = "png-invert")]
+    pub png_invert: bool,
 }
 
 /// Run the CLI pipeline: load, export, and/or stream.
@@ -90,15 +102,48 @@ pub fn run_cli(args: &CliArgs) -> anyhow::Result<()> {
     state.gcode_config.feedrate_xy = args.feedrate_xy;
     state.gcode_config.feedrate_z = args.feedrate_z;
 
+    // Configure raster import options if provided
+    if let Some(ref mode_key) = args.png_mode {
+        let mode = crate::importers::png::PngImportMode::from_cli_key(mode_key).ok_or_else(|| {
+            let valid: Vec<&str> = crate::importers::png::PngImportMode::all()
+                .iter()
+                .map(|m| m.cli_key())
+                .collect();
+            anyhow::anyhow!(
+                "Unknown --png-mode '{}'. Valid modes: {}",
+                mode_key,
+                valid.join(", ")
+            )
+        })?;
+        state.png_config.mode = mode;
+    }
+    if let Some(w_mm) = args.png_width {
+        if w_mm > 0.0 {
+            state.png_config.use_target_width = true;
+            state.png_config.target_width_mm = w_mm;
+        }
+    }
+    if args.png_invert {
+        state.png_config.invert = true;
+    }
+
     // Load input
     if let Some(ref input_path) = args.input {
         let path_lower = input_path.to_lowercase();
         if path_lower.ends_with(".svg") {
             state.load_svg(input_path)?;
-        } else if path_lower.ends_with(".png") {
+        } else if path_lower.ends_with(".png")
+            || path_lower.ends_with(".jpg")
+            || path_lower.ends_with(".jpeg")
+            || path_lower.ends_with(".bmp")
+            || path_lower.ends_with(".webp")
+        {
             state.load_png(input_path)?;
         } else {
-            anyhow::bail!("Unsupported file format: {}. Use .svg or .png", input_path);
+            anyhow::bail!(
+                "Unsupported file format: {}. Use .svg, .png, .jpg, .bmp, or .webp",
+                input_path
+            );
         }
     } else if let Some(ref text) = args.text {
         let mut text_config = crate::importers::text::TextImportConfig::default();

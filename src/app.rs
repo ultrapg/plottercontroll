@@ -55,6 +55,8 @@ pub struct FileSource {
     pub scale: f64,
     pub visible: bool,
     #[serde(default)]
+    pub png_config: Option<PngImportConfig>,
+    #[serde(default)]
     pub extras: ElementExtras,
     #[serde(skip)]
     pub path_start: usize,
@@ -1057,6 +1059,7 @@ impl AppState {
             path_offset: Point::new(0.0, 0.0),
             scale: 1.0,
             visible: true,
+            png_config: None,
             extras: ElementExtras::default(),
             path_start: 0,
             path_count: 0,
@@ -1065,6 +1068,58 @@ impl AppState {
         self.status = format!("Added file: {}", filepath);
         log::info!("Added file source {}: {}", idx, filepath);
         idx
+    }
+
+    pub fn add_png_source(
+        &mut self,
+        paths: Vec<PathData>,
+        filepath: &str,
+        config: PngImportConfig,
+    ) -> usize {
+        if paths.is_empty() {
+            self.error = Some("No paths extracted from image".to_string());
+            return usize::MAX;
+        }
+        let idx = self.source_elements.len();
+        self.source_elements.push(SourceElement::File(FileSource {
+            filepath: filepath.to_string(),
+            input_type: InputType::Png,
+            paths,
+            path_offset: Point::new(0.0, 0.0),
+            scale: 1.0,
+            visible: true,
+            png_config: Some(config),
+            extras: ElementExtras::default(),
+            path_start: 0,
+            path_count: 0,
+        }));
+        self.rebuild_all_paths();
+        self.status = format!("Added traced image: {}", filepath);
+        log::info!("Added PNG source {}: {}", idx, filepath);
+        idx
+    }
+
+    pub fn update_png_source(
+        &mut self,
+        idx: usize,
+        paths: Vec<PathData>,
+        filepath: &str,
+        config: PngImportConfig,
+    ) -> bool {
+        if paths.is_empty() {
+            self.error = Some("No paths extracted from image".to_string());
+            return false;
+        }
+        let Some(SourceElement::File(ref mut fs)) = self.source_elements.get_mut(idx) else {
+            return false;
+        };
+        fs.filepath = filepath.to_string();
+        fs.paths = paths;
+        fs.png_config = Some(config);
+        self.rebuild_all_paths();
+        self.status = format!("Updated traced image: {}", filepath);
+        log::info!("Updated PNG source {}: {}", idx, filepath);
+        true
     }
 
     pub fn apply_profile(&mut self, name: &str) {
@@ -1181,7 +1236,7 @@ impl AppState {
             anyhow::bail!("No paths extracted from PNG image");
         }
         self.source_elements.clear();
-        self.add_file_source(paths, filepath, InputType::Png);
+        self.add_png_source(paths, filepath, self.png_config.clone());
         Ok(())
     }
 
